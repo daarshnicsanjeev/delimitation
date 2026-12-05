@@ -214,22 +214,37 @@ DEFAULT_BATCH_LIMIT = 35
 CHECKPOINT_EVERY = 10
 
 
+def _find_kaggle_input(filename: str) -> Path | None:
+    root = Path("/kaggle/input")
+    if not root.exists():
+        return None
+    direct = root / "mh-raw-data" / filename
+    if direct.exists():
+        return direct
+    matches = list(root.rglob(filename))
+    return matches[0] if matches else None
+
+
 def _get_hf_token() -> str | None:
     try:
         from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
 
         token = UserSecretsClient().get_secret("HF_TOKEN")
         if token:
+            print("HF_TOKEN loaded from Kaggle UserSecretsClient")
             return token.strip()
     except Exception:  # noqa: BLE001
         pass
     import os
 
     if os.getenv("HF_TOKEN"):
+        print("HF_TOKEN loaded from environment")
         return os.environ["HF_TOKEN"].strip()
-    fallback_path = Path("/kaggle/input/mh-raw-data/hf_token.txt")
-    if fallback_path.exists():
+    fallback_path = _find_kaggle_input("hf_token.txt")
+    if fallback_path is not None:
+        print(f"HF_TOKEN loaded from {fallback_path}")
         return fallback_path.read_text(encoding="utf-8").strip()
+    print("WARNING: No HF_TOKEN found in secrets, env, or /kaggle/input")
     return None
 
 
@@ -349,10 +364,15 @@ def main() -> None:
         print(f"Sentinel {SENTINEL_REPO_PATH} already exists; exiting cleanly.")
         return
 
-    if not args.manifest.exists():
-        raise FileNotFoundError(f"Manifest not found: {args.manifest}")
+    manifest_path = args.manifest
+    if not manifest_path.exists():
+        discovered = _find_kaggle_input(manifest_path.name)
+        if discovered is not None:
+            manifest_path = discovered
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
-    all_entries = _extract_manifest_urls(args.manifest)
+    all_entries = _extract_manifest_urls(manifest_path)
     completed_stems = _completed_stems_from_hf(repo_files)
     unprocessed = [(stem, url) for stem, url in all_entries if stem not in completed_stems]
 
