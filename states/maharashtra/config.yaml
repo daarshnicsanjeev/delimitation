@@ -1,0 +1,10 @@
+state: maharashtra
+census_year: 2011
+lok_sabha_target: 72
+vidhan_sabha_target: 432
+womens_reservation_pct: 33
+population_tolerance_pct: 10.0
+district_split_penalty: 0.5
+compactness_weight: 0.5
+hf_checkpoint_repo: "daarshnicsanjeev/mh-delimitation-checkpoints"
+checkpoint_interval_minutes: 45

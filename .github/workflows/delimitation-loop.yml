@@ -1,0 +1,50 @@
+name: Delimitation Kaggle Loop
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  trigger-kaggle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Kaggle CLI
+        run: pip install --no-cache-dir kaggle six
+
+      - name: Configure Kaggle credentials
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          mkdir -p ~/.kaggle
+          if [ -n "${KAGGLE_API_TOKEN}" ]; then
+            printf '%s' "${KAGGLE_API_TOKEN}" > ~/.kaggle/access_token
+            chmod 600 ~/.kaggle/access_token
+          elif [ -n "${KAGGLE_USERNAME}" ] && [ -n "${KAGGLE_KEY}" ]; then
+            printf '{"username":"%s","key":"%s"}\n' "${KAGGLE_USERNAME}" "${KAGGLE_KEY}" > ~/.kaggle/kaggle.json
+            chmod 600 ~/.kaggle/kaggle.json
+          else
+            echo "Missing Kaggle credentials (set KAGGLE_API_TOKEN or KAGGLE_USERNAME + KAGGLE_KEY)."
+            exit 1
+          fi
+
+      - name: Check status and push Kaggle kernel if idle
+        run: |
+          STATUS_OUT=$(kaggle kernels status sanjeevchaodhari/maharashtra-delimitation 2>&1 || true)
+          echo "Current status: ${STATUS_OUT}"
+          if echo "${STATUS_OUT}" | grep -qiE "running|queued"; then
+            echo "Kernel is already running or queued; skipping push."
+          else
+            echo "Pushing kernel..."
+            kaggle kernels push -p states/maharashtra/kaggle_job/
+          fi

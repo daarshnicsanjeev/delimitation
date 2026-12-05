@@ -1,0 +1,14 @@
+{
+  "id": "sanjeevchaodhari/maharashtra-delimitation",
+  "title": "Maharashtra Delimitation Simulator",
+  "code_file": "run_simulation.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [
+    "sanjeevchaodhari/mh-raw-data"
+  ]
+}
