@@ -1,6 +1,6 @@
 {
   "id": "sanjeevchaodhari/maharashtra-delimitation",
-  "title": "Maharashtra Delimitation Simulator",
+  "title": "maharashtra-delimitation",
   "code_file": "run_simulation.py",
   "language": "python",
   "kernel_type": "script",
