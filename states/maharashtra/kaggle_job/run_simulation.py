@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import math
+import re
+import subprocess
 import sys
 import tempfile
 import urllib3
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -14,19 +19,187 @@ from urllib.parse import urlparse
 import requests
 from huggingface_hub import CommitOperationAdd, HfApi
 
-# Ensure bundled `core/` inside kaggle_job/ is importable on Kaggle.
+try:
+    import pdfplumber
+except ImportError:  # pragma: no cover - auto-install inside Kaggle container
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pdfplumber"])
+    import pdfplumber
+
+# Use local `core/` when present; otherwise use self-contained inline fallbacks
+# because `kaggle kernels push` only uploads `code_file` (`run_simulation.py`).
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
+if (SCRIPT_DIR / "core").exists() and str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from core.parsers.form20_parser import (  # noqa: E402
-    Form20ParseError,
-    NonForm20PDFError,
-    ScannedPDFError,
-    export_form20_outputs,
-    parse_form20_pdf,
-)
-from core.validators.test_form20_checksums import validate_form20_checksums  # noqa: E402
+try:
+    from core.parsers.form20_parser import (  # noqa: E402
+        Form20ParseError,
+        NonForm20PDFError,
+        ScannedPDFError,
+        export_form20_outputs,
+        parse_form20_pdf,
+    )
+    from core.validators.test_form20_checksums import validate_form20_checksums  # noqa: E402
+except ModuleNotFoundError:
+    class Form20ParseError(Exception):
+        pass
+
+    class NonForm20PDFError(Form20ParseError):
+        pass
+
+    class ScannedPDFError(Form20ParseError):
+        pass
+
+    @dataclass
+    class BoothVoteRow:
+        serial_no: str
+        polling_station: str
+        candidate_votes: dict[str, int]
+        total_valid_votes: int
+        rejected_votes: int
+        nota: int
+        total_votes: int
+        tendered_votes: int
+
+    @dataclass
+    class SummaryVoteRow:
+        label: str
+        candidate_votes: dict[str, int]
+        total_valid_votes: int
+        rejected_votes: int
+        nota: int
+        total_votes: int
+        tendered_votes: int
+
+    @dataclass
+    class Form20Constituency:
+        source_pdf: str
+        constituency_name: str
+        total_electors: int | None
+        candidates: list[str]
+        booths: list[BoothVoteRow]
+        summaries: dict[str, SummaryVoteRow]
+
+    def _clean_cell(value: str | None) -> str:
+        return " ".join(value.split()).strip() if value else ""
+
+    def _parse_int(value: str | None, *, field_name: str) -> int:
+        cleaned = _clean_cell(value).replace(",", "")
+        if not cleaned or not re.fullmatch(r"-?\d+", cleaned):
+            raise Form20ParseError(f"Malformed integer for {field_name}: {value!r}")
+        return int(cleaned)
+
+    def _extract_metadata(first_page_text: str) -> tuple[str, int | None]:
+        constituency = "UNKNOWN"
+        m_ac = re.search(
+            r"Name of Assembly/segment\s*[.\s:]*([^\r\n]+?)(?:\s+Assembly Election|\s*$)",
+            first_page_text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if m_ac:
+            constituency = m_ac.group(1).strip(" .:-")
+        total_electors: int | None = None
+        m_el = re.search(r"Total No\. of Electors[^\d\r\n]*(\d[\d,]*)", first_page_text, re.IGNORECASE)
+        if m_el:
+            total_electors = int(m_el.group(1).replace(",", ""))
+        return constituency, total_electors
+
+    def parse_form20_pdf(pdf_path: Path, max_retries: int = 5) -> Form20Constituency:  # noqa: ARG001
+        candidates: list[str] = []
+        booths: list[BoothVoteRow] = []
+        summaries: dict[str, SummaryVoteRow] = {}
+        with pdfplumber.open(pdf_path) as pdf:
+            if not pdf.pages:
+                raise Form20ParseError(f"{pdf_path.name} has 0 pages")
+            first_text = pdf.pages[0].extract_text() or ""
+            if not first_text.strip():
+                raise ScannedPDFError(f"{pdf_path.name} is a scanned image PDF (no extractable text)")
+            upper_text = first_text.upper()
+            if "FORM 20" not in upper_text and "FINAL RESULT SHEET" not in upper_text:
+                first_line = " | ".join(line.strip() for line in first_text.splitlines()[:3] if line.strip())
+                raise NonForm20PDFError(f"{pdf_path.name} is not a Form 20 result sheet (header: {first_line!r})")
+            constituency_name, total_electors = _extract_metadata(first_text)
+            for page in pdf.pages:
+                clean_page = page.filter(
+                    lambda obj: not (
+                        obj.get("object_type") == "char"
+                        and obj.get("top", 0) > page.height * 0.85
+                        and obj.get("size", 0) >= 9.5
+                        and "Bold" in str(obj.get("fontname", ""))
+                    )
+                )
+                for table in clean_page.extract_tables() or []:
+                    for row in table:
+                        if not row or len(row) < 8:
+                            continue
+                        first = _clean_cell(row[0]).lower()
+                        if "serial" in first and "polling" in first:
+                            continue
+                        if row[0] is None and row[1] is None and any(_clean_cell(c) for c in row[2:-5]):
+                            if not candidates:
+                                candidates = [_clean_cell(c) for c in row[2:-5]]
+                            continue
+                        label_raw = _clean_cell(row[0])
+                        if not label_raw:
+                            continue
+                        if not candidates:
+                            raise Form20ParseError(f"Data row before candidate headers in {pdf_path.name}")
+                        if len(row) != 2 + len(candidates) + 5:
+                            raise Form20ParseError(f"Column count mismatch in row {label_raw!r}")
+                        cand_votes = {
+                            cand: _parse_int(cell, field_name=f"{label_raw}:{cand}")
+                            for cand, cell in zip(candidates, row[2 : 2 + len(candidates)])
+                        }
+                        tail = row[2 + len(candidates) :]
+                        tv, rej, nota, tot, tend = (
+                            _parse_int(tail[0], field_name=f"{label_raw}:tv"),
+                            _parse_int(tail[1], field_name=f"{label_raw}:rej"),
+                            _parse_int(tail[2], field_name=f"{label_raw}:nota"),
+                            _parse_int(tail[3], field_name=f"{label_raw}:tot"),
+                            _parse_int(tail[4], field_name=f"{label_raw}:tend"),
+                        )
+                        if re.fullmatch(r"\d+", label_raw):
+                            booths.append(
+                                BoothVoteRow(label_raw, _clean_cell(row[1]) or label_raw, cand_votes, tv, rej, nota, tot, tend)
+                            )
+                        else:
+                            summaries[label_raw] = SummaryVoteRow(label_raw, cand_votes, tv, rej, nota, tot, tend)
+        if not booths:
+            raise Form20ParseError(f"No polling-station rows extracted from {pdf_path.name}")
+        return Form20Constituency(pdf_path.name, constituency_name, total_electors, candidates, booths, summaries)
+
+    def export_form20_outputs(parsed: Form20Constituency, out_dir: Path, *, stem: str | None = None) -> tuple[Path, Path]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        base = stem or Path(parsed.source_pdf).stem
+        csv_path = out_dir / f"{base}_booths.csv"
+        json_path = out_dir / f"{base}_summary.json"
+        fieldnames = ["serial_no", "polling_station", *parsed.candidates, "total_valid_votes", "rejected_votes", "nota", "total_votes", "tendered_votes"]
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            for b in parsed.booths:
+                writer.writerow({"serial_no": b.serial_no, "polling_station": b.polling_station, **b.candidate_votes, "total_valid_votes": b.total_valid_votes, "rejected_votes": b.rejected_votes, "nota": b.nota, "total_votes": b.total_votes, "tendered_votes": b.tendered_votes})
+        json_path.write_text(json.dumps(asdict(parsed), indent=2), encoding="utf-8")
+        return csv_path, json_path
+
+    def validate_form20_checksums(parsed: Form20Constituency) -> None:
+        assert parsed.booths, "Parsed Form 20 must contain at least one booth row"
+        for b in parsed.booths:
+            for val in (*b.candidate_votes.values(), b.total_valid_votes, b.rejected_votes, b.nota, b.total_votes, b.tendered_votes):
+                assert isinstance(val, int) and not isinstance(val, bool) and not math.isnan(val) and val >= 0
+            assert sum(b.candidate_votes.values()) == b.total_valid_votes
+            assert b.total_valid_votes + b.rejected_votes + b.nota == b.total_votes
+            if parsed.total_electors is not None:
+                assert b.total_votes <= parsed.total_electors
+        evm = parsed.summaries.get("Total EVM Votes")
+        assert evm is not None, "Missing 'Total EVM Votes' summary row"
+        for cand in parsed.candidates:
+            assert sum(b.candidate_votes[cand] for b in parsed.booths) == evm.candidate_votes[cand]
+        assert sum(b.total_valid_votes for b in parsed.booths) == evm.total_valid_votes
+        assert sum(b.rejected_votes for b in parsed.booths) == evm.rejected_votes
+        assert sum(b.nota for b in parsed.booths) == evm.nota
+        assert sum(b.total_votes for b in parsed.booths) == evm.total_votes
+        assert sum(b.tendered_votes for b in parsed.booths) == evm.tendered_votes
 
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
