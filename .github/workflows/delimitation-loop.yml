@@ -17,10 +17,41 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Kaggle CLI
-        run: pip install --no-cache-dir kaggle six
+      - name: Install Kaggle and Hugging Face CLIs
+        run: pip install --no-cache-dir kaggle six huggingface_hub
+
+      - name: Check Hugging Face batch completion sentinel
+        id: hf_sentinel
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'EOF'
+          import os, sys
+          from huggingface_hub import HfApi
+
+          token = os.getenv("HF_TOKEN") or None
+          api = HfApi(token=token)
+          try:
+              exists = api.file_exists(
+                  repo_id="daarshnicsanjeev/mh-delimitation-checkpoints",
+                  filename="maharashtra/FORM20_BATCH_COMPLETE.json",
+                  repo_type="dataset",
+              )
+          except Exception as exc:
+              print(f"Warning: could not check HF sentinel ({exc}); continuing.")
+              exists = False
+
+          if exists:
+              print("All Form 20 batches complete; skipping Kaggle push")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("complete=true\n")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("complete=false\n")
+          EOF
 
       - name: Configure Kaggle credentials
+        if: steps.hf_sentinel.outputs.complete != 'true'
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
@@ -39,6 +70,7 @@ jobs:
           fi
 
       - name: Check status and push Kaggle kernel if idle
+        if: steps.hf_sentinel.outputs.complete != 'true'
         run: |
           STATUS_OUT=$(kaggle kernels status sanjeevchaodhari/maharashtra-delimitation 2>&1 || true)
           echo "Current status: ${STATUS_OUT}"
