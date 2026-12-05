@@ -218,9 +218,19 @@ def _get_hf_token() -> str | None:
     try:
         from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
 
-        return UserSecretsClient().get_secret("HF_TOKEN")
+        token = UserSecretsClient().get_secret("HF_TOKEN")
+        if token:
+            return token.strip()
     except Exception:  # noqa: BLE001
-        return None
+        pass
+    import os
+
+    if os.getenv("HF_TOKEN"):
+        return os.environ["HF_TOKEN"].strip()
+    fallback_path = Path("/kaggle/input/mh-raw-data/hf_token.txt")
+    if fallback_path.exists():
+        return fallback_path.read_text(encoding="utf-8").strip()
+    return None
 
 
 def _download_pdf(url: str, dest_path: Path, max_retries: int = MAX_RETRIES) -> None:
