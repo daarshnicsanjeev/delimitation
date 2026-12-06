@@ -1,11 +1,11 @@
 {
-  "generated_utc": "2026-12-06T11:55:47.631178+00:00",
+  "generated_utc": "2026-12-06T16:47:40.385954+00:00",
   "form20": {
-    "manifest_unique_urls": 568,
-    "manifest_portals": 18,
-    "passed_gate1_files": 57,
-    "total_booths_parsed": 16823,
-    "unique_acs_covered_of_288": 18,
+    "manifest_unique_urls": 821,
+    "manifest_portals": 40,
+    "passed_gate1_files": 73,
+    "total_booths_parsed": 21795,
+    "unique_acs_covered_of_288": 34,
     "covered_ac_nos": [
       37,
       38,
@@ -13,6 +13,22 @@
       40,
       41,
       42,
+      83,
+      88,
+      89,
+      90,
+      113,
+      120,
+      122,
+      124,
+      126,
+      127,
+      159,
+      165,
+      167,
+      170,
+      172,
+      190,
       216,
       217,
       218,
@@ -26,10 +42,14 @@
       226,
       227
     ],
-    "missing_ac_count_of_288": 270,
+    "missing_ac_count_of_288": 254,
     "covered_districts": [
       "AHMADNAGAR",
-      "AMRAVATI"
+      "AMRAVATI",
+      "MUMBAI (SUBURBAN) *",
+      "NANDED",
+      "NASHIK",
+      "RAIGARH"
     ],
     "districts_without_clean_form20": [
       "AKOLA",
@@ -47,15 +67,11 @@
       "KOLHAPUR",
       "LATUR",
       "MUMBAI",
-      "MUMBAI (SUBURBAN) *",
       "NAGPUR",
-      "NANDED",
       "NANDURBAR *",
-      "NASHIK",
       "OSMANABAD",
       "PARBHANI",
       "PUNE",
-      "RAIGARH",
       "RATNAGIRI",
       "SANGLI",
       "SATARA",
@@ -67,21 +83,21 @@
       "YAVATMAL"
     ],
     "error_breakdown": {
-      "non_form20": 159,
-      "scanned_ocr_needed": 148,
-      "failed": 35
+      "non_form20": 295,
+      "scanned_ocr_needed": 306,
+      "failed": 65
     },
-    "recovery_sentinel": {
+    "batch_36dist_sentinel": {
       "state": "maharashtra",
-      "recovery_processed": 186,
+      "recovery_processed": 340,
       "counts": {
-        "passed_gate1": 0,
-        "non_form20": 0,
-        "scanned_ocr_attempted": 148,
-        "still_failed": 38
+        "passed_gate1": 16,
+        "non_form20": 136,
+        "scanned_ocr_attempted": 158,
+        "still_failed": 30
       },
       "tesseract_available": true,
-      "completed_utc": "2026-12-06T11:26:44.342856+00:00"
+      "completed_utc": "2026-12-06T16:32:14.883443+00:00"
     },
     "parsed_constituencies": [
       {
@@ -475,6 +491,134 @@
         "constituency_name": "226-SHRIGONDA",
         "booths": 345,
         "total_electors": 341040
+      },
+      {
+        "stem": "2024122017",
+        "year": 2024,
+        "ac_no": 172,
+        "constituency_name": "172-ANUSHAKTI NAGAR",
+        "booths": 262,
+        "total_electors": 269151
+      },
+      {
+        "stem": "2024122020",
+        "year": 2024,
+        "ac_no": 159,
+        "constituency_name": "159-DINDOSHI",
+        "booths": 286,
+        "total_electors": 306552
+      },
+      {
+        "stem": "2024122035",
+        "year": 2024,
+        "ac_no": 170,
+        "constituency_name": "170-GHATKOPAR EAST",
+        "booths": 257,
+        "total_electors": 249577
+      },
+      {
+        "stem": "2024122037",
+        "year": 2024,
+        "ac_no": 83,
+        "constituency_name": "83-KINWAT",
+        "booths": 331,
+        "total_electors": 278803
+      },
+      {
+        "stem": "2024122046",
+        "year": 2024,
+        "ac_no": 88,
+        "constituency_name": "88-LOHA",
+        "booths": 338,
+        "total_electors": 302580
+      },
+      {
+        "stem": "2024122077",
+        "year": 2024,
+        "ac_no": 90,
+        "constituency_name": "90-DEGLUR (SC)",
+        "booths": 351,
+        "total_electors": 312425
+      },
+      {
+        "stem": "2024122082-1",
+        "year": 2024,
+        "ac_no": 165,
+        "constituency_name": "165-ANDHERI WEST",
+        "booths": 301,
+        "total_electors": 288139
+      },
+      {
+        "stem": "2024122090",
+        "year": 2024,
+        "ac_no": 190,
+        "constituency_name": "190-URAN",
+        "booths": 355,
+        "total_electors": 342148
+      },
+      {
+        "stem": "2024122091",
+        "year": 2024,
+        "ac_no": 89,
+        "constituency_name": "89-NAIGAON",
+        "booths": 350,
+        "total_electors": 310610
+      },
+      {
+        "stem": "2024122311",
+        "year": 2024,
+        "ac_no": 113,
+        "constituency_name": "113-Nandgaon (Gen)",
+        "booths": 331,
+        "total_electors": 333907
+      },
+      {
+        "stem": "2024122331",
+        "year": 2024,
+        "ac_no": 122,
+        "constituency_name": "122-Dindori (ST)",
+        "booths": 357,
+        "total_electors": 321811
+      },
+      {
+        "stem": "2024122336",
+        "year": 2024,
+        "ac_no": 127,
+        "constituency_name": "127-Igatpuri (ST)",
+        "booths": 289,
+        "total_electors": 274360
+      },
+      {
+        "stem": "2024122342",
+        "year": 2024,
+        "ac_no": 120,
+        "constituency_name": "120-Sinnar (Gen)",
+        "booths": 321,
+        "total_electors": 307947
+      },
+      {
+        "stem": "2024122343",
+        "year": 2024,
+        "ac_no": 124,
+        "constituency_name": "124-Nashik Central (Gen)",
+        "booths": 295,
+        "total_electors": 328161
+      },
+      {
+        "stem": "2024122365",
+        "year": 2024,
+        "ac_no": 126,
+        "constituency_name": "126-Deolali (SC)",
+        "booths": 269,
+        "total_electors": 277600
+      },
+      {
+        "stem": "2024122372-1",
+        "year": 2024,
+        "ac_no": 167,
+        "constituency_name": "167-Vile Parle (Gen)",
+        "booths": 279,
+        "total_electors": 269715
       },
       {
         "stem": "2024122417",
