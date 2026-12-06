@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-06T07:47:27.815716+00:00",
+  "generated_utc": "2026-12-06T11:35:09.252020+00:00",
   "form20": {
     "total_manifest_stems": 399,
     "passed_gate1_files": 54,
@@ -69,6 +69,19 @@
       "non_form20": 159,
       "scanned_ocr_needed": 148,
       "failed": 38
+    },
+    "recovery_attempted_errors": 186,
+    "recovery_sentinel": {
+      "state": "maharashtra",
+      "recovery_processed": 186,
+      "counts": {
+        "passed_gate1": 0,
+        "non_form20": 0,
+        "scanned_ocr_attempted": 148,
+        "still_failed": 38
+      },
+      "tesseract_available": true,
+      "completed_utc": "2026-12-06T11:26:44.342856+00:00"
     },
     "parsed_constituencies": [
       {
@@ -507,7 +520,7 @@
   },
   "gis": {
     "total_polygons": 48926,
-    "crs": "{\"$schema\": \"https://proj.org/schemas/v0.7/projjson.schema.json\", \"type\": \"ProjectedCRS\", \"name\": \"WGS 84 / UTM zone 43N\", \"base_crs\": {\"type\": \"GeographicCRS\", \"name\": \"WGS 84\", \"datum_ensemble\": {\"name\": \"World Geodetic System 1984 ensemble\", \"members\": [{\"name\": \"World Geodetic System 1984 (Transit)\"}, {\"name\": \"World Geodetic System 1984 (G730)\"}, {\"name\": \"World Geodetic System 1984 (G873)\"}, {\"name\": \"World Geodetic System 1984 (G1150)\"}, {\"name\": \"World Geodetic System 1984 (G1674)\"}, {\"name\": \"World Geodetic System 1984 (G1762)\"}, {\"name\": \"World Geodetic System 1984 (G2139)\"}, {\"name\": \"World Geodetic System 1984 (G2296)\"}], \"ellipsoid\": {\"name\": \"WGS 84\", \"semi_major_axis\": 6378137, \"inverse_flattening\": 298.257223563}, \"accuracy\": \"2.0\", \"id\": {\"authority\": \"EPSG\", \"code\": 6326}}, \"coordinate_system\": {\"subtype\": \"ellipsoidal\", \"axis\": [{\"name\": \"Geodetic latitude\", \"abbreviation\": \"Lat\", \"direction\": \"north\", \"unit\": \"degree\"}, {\"name\": \"Geodetic longitude\", \"abbreviation\": \"Lon\", \"direction\": \"east\", \"unit\": \"degree\"}]}, \"id\": {\"authority\": \"EPSG\", \"code\": 4326}}, \"conversion\": {\"name\": \"UTM zone 43N\", \"method\": {\"name\": \"Transverse Mercator\", \"id\": {\"authority\": \"EPSG\", \"code\": 9807}}, \"parameters\": [{\"name\": \"Latitude of natural origin\", \"value\": 0, \"unit\": \"degree\", \"id\": {\"authority\": \"EPSG\", \"code\": 8801}}, {\"name\": \"Longitude of natural origin\", \"value\": 75, \"unit\": \"degree\", \"id\": {\"authority\": \"EPSG\", \"code\": 8802}}, {\"name\": \"Scale factor at natural origin\", \"value\": 0.9996, \"unit\": \"unity\", \"id\": {\"authority\": \"EPSG\", \"code\": 8805}}, {\"name\": \"False easting\", \"value\": 500000, \"unit\": \"metre\", \"id\": {\"authority\": \"EPSG\", \"code\": 8806}}, {\"name\": \"False northing\", \"value\": 0, \"unit\": \"metre\", \"id\": {\"authority\": \"EPSG\", \"code\": 8807}}]}, \"coordinate_system\": {\"subtype\": \"Cartesian\", \"axis\": [{\"name\": \"Easting\", \"abbreviation\": \"E\", \"direction\": \"east\", \"unit\": \"metre\"}, {\"name\": \"Northing\", \"abbreviation\": \"N\", \"direction\": \"north\", \"unit\": \"metre\"}]}, \"scope\": \"Navigation and medium accuracy spatial referencing.\", \"area\": \"Between 72\\u00b0E and 78\\u00b0E, northern hemisphere between equator and 84\\u00b0N, onshore and offshore. China. India. Kazakhstan. Kyrgyzstan. Maldives. Pakistan. Russian Federation. Tajikistan. Uzbekistan.\", \"bbox\": {\"south_latitude\": 0, \"west_longitude\": 72, \"north_latitude\": 84, \"east_longitude\": 78}, \"id\": {\"authority\": \"EPSG\", \"code\": 32643}}",
+    "crs_epsg": "EPSG:32643",
     "valid_rate": 1.0
   },
   "census_2011": {

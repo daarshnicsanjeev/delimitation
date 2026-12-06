@@ -11,10 +11,12 @@ from core.parsers.form20_parser import (
     BoothVoteRow,
     Form20Constituency,
     NonForm20PDFError,
+    OcrWord,
     ScannedPDFError,
     SummaryVoteRow,
     export_form20_outputs,
     parse_form20_pdf,
+    parse_ocr_word_pages,
 )
 
 
@@ -157,3 +159,35 @@ def test_gate1_rejects_negative_mismatch_and_excess_electors() -> None:
     )
     with pytest.raises(AssertionError, match="exceed constituency electors"):
         validate_form20_checksums(excess_electors)
+
+
+def test_ocr_word_box_alignment_and_gate1() -> None:
+    """Verify tabular OCR word-box alignment passes Gate 1 on clean boxes and rejects noisy sums."""
+    # Simulate OCR bounding boxes for a 2-candidate Form 20 page
+    xs = [40, 90, 160, 220, 290, 350, 410, 470, 530]  # serial, station, c1, c2, tv, rej, nota, tot, tend
+    words = [
+        OcrWord("FORM", 40, 20, 40, 14),
+        OcrWord("20", 90, 20, 20, 14),
+        OcrWord("Name of Assembly/segment ... 99-TEST", 40, 40, 200, 14),
+        OcrWord("1", xs[0], 100, 10, 14), OcrWord("1", xs[1], 100, 10, 14),
+        OcrWord("60", xs[2], 100, 18, 14), OcrWord("40", xs[3], 100, 18, 14),
+        OcrWord("100", xs[4], 100, 24, 14), OcrWord("0", xs[5], 100, 10, 14),
+        OcrWord("2", xs[6], 100, 10, 14), OcrWord("102", xs[7], 100, 24, 14), OcrWord("0", xs[8], 100, 10, 14),
+        OcrWord("2", xs[0], 130, 10, 14), OcrWord("2", xs[1], 130, 10, 14),
+        OcrWord("30", xs[2], 130, 18, 14), OcrWord("20", xs[3], 130, 18, 14),
+        OcrWord("50", xs[4], 130, 18, 14), OcrWord("1", xs[5], 130, 10, 14),
+        OcrWord("1", xs[6], 130, 10, 14), OcrWord("52", xs[7], 130, 18, 14), OcrWord("0", xs[8], 130, 10, 14),
+        OcrWord("Total EVM Votes", 40, 170, 80, 14),
+        OcrWord("90", xs[2], 170, 18, 14), OcrWord("60", xs[3], 170, 18, 14),
+        OcrWord("150", xs[4], 170, 24, 14), OcrWord("1", xs[5], 170, 10, 14),
+        OcrWord("3", xs[6], 170, 10, 14), OcrWord("154", xs[7], 170, 24, 14), OcrWord("0", xs[8], 170, 10, 14),
+    ]
+    parsed = parse_ocr_word_pages(Path("ocr_test.pdf"), [words])
+    validate_form20_checksums(parsed)
+    assert len(parsed.booths) == 2
+
+    # Perturb booth 1 total_valid_votes to verify Gate 1 rejects noisy OCR sums
+    words[7] = OcrWord("999", xs[4], 100, 24, 14)
+    noisy = parse_ocr_word_pages(Path("ocr_noisy.pdf"), [words])
+    with pytest.raises(AssertionError):
+        validate_form20_checksums(noisy)
