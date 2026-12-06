@@ -210,7 +210,7 @@ HEARTBEAT_REPO_PATH = "maharashtra/maharashtra_heartbeat.txt"
 FORM20_REPO_PREFIX = "maharashtra/form20"
 DEFAULT_MANIFEST_PATH = Path("/kaggle/input/mh-raw-data/maharashtra_form20_manifest.json")
 MAX_RETRIES = 5
-DEFAULT_BATCH_LIMIT = 35
+DEFAULT_BATCH_LIMIT = 100
 CHECKPOINT_EVERY = 10
 
 
