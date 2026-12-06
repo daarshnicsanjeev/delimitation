@@ -34,7 +34,7 @@ jobs:
           try:
               exists = api.file_exists(
                   repo_id="daarshnicsanjeev/mh-delimitation-checkpoints",
-                  filename="maharashtra/FORM20_BATCH_COMPLETE.json",
+                  filename="maharashtra/FORM20_RECOVERY_COMPLETE.json",
                   repo_type="dataset",
               )
           except Exception as exc:
@@ -42,7 +42,7 @@ jobs:
               exists = False
 
           if exists:
-              print("All Form 20 batches complete; skipping Kaggle push")
+              print("All Form 20 recovery batches complete; skipping Kaggle push")
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
                   fh.write("complete=true\n")
           else:
