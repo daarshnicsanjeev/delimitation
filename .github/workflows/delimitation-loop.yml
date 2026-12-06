@@ -8,6 +8,8 @@ on:
 jobs:
   trigger-kaggle:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,6 +51,33 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
                   fh.write("complete=false\n")
           EOF
+
+      - name: Disable Kaggle GPU in kernel-metadata.json after VLM completion
+        if: steps.hf_sentinel.outputs.complete == 'true'
+        run: |
+          python - <<'EOF'
+          import json
+          from pathlib import Path
+
+          meta_path = Path("states/maharashtra/kaggle_job/kernel-metadata.json")
+          data = json.loads(meta_path.read_text(encoding="utf-8"))
+          if data.get("enable_gpu") != "false":
+              data["enable_gpu"] = "false"
+              meta_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+              print("Updated kernel-metadata.json: enable_gpu -> false")
+          else:
+              print("kernel-metadata.json already has enable_gpu=false")
+          EOF
+
+          git add states/maharashtra/kaggle_job/kernel-metadata.json
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Disable Kaggle GPU after Form 20 VLM recovery completion [skip ci]"
+            git push origin HEAD:main
+          else
+            echo "No changes to kernel-metadata.json; skipping commit and push."
+          fi
 
       - name: Configure Kaggle credentials
         if: steps.hf_sentinel.outputs.complete != 'true'
