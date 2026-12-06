@@ -34,7 +34,7 @@ import pdfplumber  # noqa: E402
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 HF_REPO_ID = "daarshnicsanjeev/mh-delimitation-checkpoints"
-RECOVERY_SENTINEL_PATH = "maharashtra/FORM20_RECOVERY_COMPLETE.json"
+RECOVERY_SENTINEL_PATH = "maharashtra/FORM20_36DIST_COMPLETE.json"
 HEARTBEAT_REPO_PATH = "maharashtra/maharashtra_heartbeat.txt"
 FORM20_REPO_PREFIX = "maharashtra/form20"
 CEO_FORM20_INDEX_URL = "https://ceoelection.maharashtra.gov.in/ceo/Form20-AC-Election-2024.aspx"
@@ -135,6 +135,16 @@ def _extract_metadata(first_page_text: str) -> tuple[str, int | None]:
     return constituency, total_electors
 
 
+def _preprocess_ocr_image(pil_img: object) -> object:
+    from PIL import ImageOps  # type: ignore[import-not-found]
+
+    gray = pil_img.convert("L")  # type: ignore[attr-defined]
+    w, h = gray.size
+    cropped = gray.crop((int(w * 0.01), int(h * 0.03), int(w * 0.99), int(h * 0.97)))
+    contrasted = ImageOps.autocontrast(cropped, cutoff=1)
+    return contrasted.point(lambda px: 0 if px < 165 else 255)
+
+
 def _ocr_pdf_pages(pdf_path: Path, max_retries: int = MAX_RETRIES) -> list[str]:
     attempts = min(max_retries, MAX_RETRIES)
     last_reason = "tesseract not installed"
@@ -148,7 +158,7 @@ def _ocr_pdf_pages(pdf_path: Path, max_retries: int = MAX_RETRIES) -> list[str]:
             texts: list[str] = []
             for page in doc:
                 bitmap = page.render(scale=2.0)
-                pil_img = bitmap.to_pil()
+                pil_img = _preprocess_ocr_image(bitmap.to_pil())
                 texts.append(pytesseract.image_to_string(pil_img, config="--psm 6"))
             return texts
         except Exception as exc:  # noqa: BLE001
@@ -157,8 +167,10 @@ def _ocr_pdf_pages(pdf_path: Path, max_retries: int = MAX_RETRIES) -> list[str]:
 
 
 def _is_main_header_row(row: list[str | None]) -> bool:
-    first = _clean_cell(row[0]).lower() if row else ""
-    return ("serial" in first and "polling" in first) or ("name of assembly segment" in first)
+    head = " ".join(_clean_cell(c).lower() for c in row[:2])
+    return ("polling" in head and ("serial" in head or "sr." in head or "no." in head)) or (
+        "assembly segment" in head or "assembly segments" in head
+    )
 
 
 def _is_candidate_header_row(row: list[str | None], data_start_col: int) -> bool:
@@ -229,13 +241,24 @@ def parse_form20_pdf(pdf_path: Path, *, enable_ocr: bool = True) -> Form20Consti
             )
             for table in clean_page.extract_tables() or []:
                 table_data_start = 2
+                nota_before_valid = False
                 for row in table:
                     if not row or len(row) < 7:
                         continue
                     if _is_main_header_row(row):
-                        if "name of assembly segment" in _clean_cell(row[0]).lower():
+                        head_two = " ".join(_clean_cell(c).lower() for c in row[:2])
+                        if "assembly segment" in head_two or "assembly segments" in head_two:
                             saw_segment_summary_only = True
-                        table_data_start = 2 if (len(row) > 1 and row[1] is None) else 1
+                        table_data_start = (
+                            2
+                            if (
+                                len(row) > 1
+                                and (row[1] is None or "polling" in _clean_cell(row[1]).lower() or "segment" in _clean_cell(row[1]).lower())
+                            )
+                            else 1
+                        )
+                        tail_hdr = " ".join(_clean_cell(c).lower() for c in row[-5:])
+                        nota_before_valid = "nota" not in tail_hdr and "a t o n" not in tail_hdr
                         continue
                     if _is_candidate_header_row(row, table_data_start):
                         if not candidates:
@@ -265,13 +288,22 @@ def parse_form20_pdf(pdf_path: Path, *, enable_ocr: bool = True) -> Form20Consti
                         for cand, cell in zip(candidates, row[row_data_start : row_data_start + len(candidates)])
                     }
                     tail = row[row_data_start + len(candidates) :]
-                    tv, rej, nota, tot, tend = (
-                        _parse_int(tail[0], field_name=f"{label_raw}:tv"),
-                        _parse_int(tail[1], field_name=f"{label_raw}:rej"),
-                        _parse_int(tail[2], field_name=f"{label_raw}:nota"),
-                        _parse_int(tail[3], field_name=f"{label_raw}:tot"),
-                        _parse_int(tail[4], field_name=f"{label_raw}:tend"),
-                    )
+                    if nota_before_valid:
+                        nota, tv, rej, tot, tend = (
+                            _parse_int(tail[0], field_name=f"{label_raw}:nota"),
+                            _parse_int(tail[1], field_name=f"{label_raw}:tv"),
+                            _parse_int(tail[2], field_name=f"{label_raw}:rej"),
+                            _parse_int(tail[3], field_name=f"{label_raw}:tot"),
+                            _parse_int(tail[4], field_name=f"{label_raw}:tend"),
+                        )
+                    else:
+                        tv, rej, nota, tot, tend = (
+                            _parse_int(tail[0], field_name=f"{label_raw}:tv"),
+                            _parse_int(tail[1], field_name=f"{label_raw}:rej"),
+                            _parse_int(tail[2], field_name=f"{label_raw}:nota"),
+                            _parse_int(tail[3], field_name=f"{label_raw}:tot"),
+                            _parse_int(tail[4], field_name=f"{label_raw}:tend"),
+                        )
                     if re.fullmatch(r"\d+[A-Za-z]?", label_raw):
                         station = _clean_cell(row[1]) if row_data_start == 2 else label_raw
                         booths.append(BoothVoteRow(label_raw, station or label_raw, cand_votes, tv, rej, nota, tot, tend))
@@ -458,27 +490,21 @@ def main() -> None:
     prefix = f"{FORM20_REPO_PREFIX}/"
     passed_stems = {f[len(prefix) : -len("_booths.csv")] for f in repo_files if f.startswith(prefix) and f.endswith("_booths.csv")}
     error_files = [f for f in repo_files if f.startswith(prefix) and f.endswith("_error.json")]
+    existing_err_stems = {f[len(prefix) : -len("_error.json")] for f in error_files}
+    already_seen = passed_stems | existing_err_stems
 
     recovery_queue: list[tuple[str, str, bool]] = []
-    if error_files:
-        snap_dir = Path(
-            api.snapshot_download(
-                repo_id=HF_REPO_ID,
-                repo_type="dataset",
-                allow_patterns=[f"{prefix}*_error.json"],
-            )
-        )
-        for err_local in sorted((snap_dir / FORM20_REPO_PREFIX).glob("*_error.json")):
-            err_data = json.loads(err_local.read_text(encoding="utf-8"))
-            stem = err_data.get("stem", "")
-            if not stem or stem in passed_stems or err_data.get("recovery_attempted"):
-                continue
-            if err_data.get("category") in ("scanned_ocr_needed", "failed"):
-                recovery_queue.append((stem, err_data["url"], True))
+    seen_new_stems: set[str] = set()
+    for url in sorted(manifest_urls):
+        stem = Path(urlparse(url).path).stem
+        if not stem or stem in already_seen or stem in seen_new_stems:
+            continue
+        seen_new_stems.add(stem)
+        recovery_queue.append((stem, url, False))
 
-    existing_err_stems = {f[len(prefix) : -len("_error.json")] for f in error_files}
     for stem, url in new_portal_entries:
-        if stem not in passed_stems and stem not in existing_err_stems:
+        if stem not in already_seen and stem not in seen_new_stems:
+            seen_new_stems.add(stem)
             recovery_queue.append((stem, url, False))
 
     print(f"Recovery queue size: {len(recovery_queue)} (passed={len(passed_stems)}, errors={len(error_files)})")
