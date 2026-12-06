@@ -1,4 +1,4 @@
-"""Resumable Kaggle cloud recovery runner for Maharashtra Form 20 (OCR, failed retries, new portals)."""
+"""Key-free Kaggle T4 VLM recovery runner for Maharashtra Form 20 PDFs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,15 +16,14 @@ import urllib3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
 
 import requests
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
 
-for _pkg in ("pdfplumber", "pytesseract", "pypdfium2", "pillow"):
+for _pkg in ("pdfplumber", "pypdfium2", "pillow"):
     try:
         __import__("PIL" if _pkg == "pillow" else _pkg)
-    except ImportError:  # pragma: no cover - auto-install inside Kaggle container
+    except ImportError:  # pragma: no cover
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", _pkg])
 
 import pdfplumber  # noqa: E402
@@ -34,17 +32,32 @@ import pdfplumber  # noqa: E402
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 HF_REPO_ID = "daarshnicsanjeev/mh-delimitation-checkpoints"
-RECOVERY_SENTINEL_PATH = "maharashtra/FORM20_36DIST_COMPLETE.json"
+VLM_SENTINEL_PATH = "maharashtra/FORM20_VLM_COMPLETE.json"
 HEARTBEAT_REPO_PATH = "maharashtra/maharashtra_heartbeat.txt"
 FORM20_REPO_PREFIX = "maharashtra/form20"
-CEO_FORM20_INDEX_URL = "https://ceoelection.maharashtra.gov.in/ceo/Form20-AC-Election-2024.aspx"
-DEFAULT_MANIFEST_PATH = Path("/kaggle/input/mh-raw-data/maharashtra_form20_manifest.json")
+
+PRIMARY_VLM_ID = "Qwen/Qwen4-35B-A3B"
+FALLBACK_VLM_ID = "Qwen/Qwen3-VL-8B-Instruct"
 
 MAX_RETRIES = 5
-BATCH_CHUNK_SIZE = 50
+BATCH_CHUNK_SIZE = 25
 CHECKPOINT_EVERY = 10
 MAX_RUNTIME_SECONDS = 10.5 * 3600
+MAX_VLM_PAGE_SECONDS = 90.0
 ZERO_TOKENS = {"", "-", "--", "nil", "nill", "na", "n.a."}
+
+VLM_FORM20_PROMPT = (
+    "You are reading a scanned Indian Election Form 20 (Final Result Sheet), possibly with mixed "
+    "Marathi/Devanagari and English text. Extract ONLY valid JSON with no markdown fences:\n"
+    '{"constituency_name": "<AC No-Name or UNKNOWN>", "total_electors": <int or null>, '
+    '"candidates": ["<cand1>", ...], '
+    '"booths": [{"serial_no": "<str>", "polling_station": "<str>", "votes": [<int>, ...], '
+    '"total_valid_votes": <int>, "rejected_votes": <int>, "nota": <int>, "total_votes": <int>, '
+    '"tendered_votes": <int>}], '
+    '"summaries": [{"label": "Total EVM Votes"|"Total Postal Ballot Votes"|"Total Votes Polled", '
+    '"votes": [<int>, ...], "total_valid_votes": <int>, "rejected_votes": <int>, '
+    '"nota": <int>, "total_votes": <int>, "tendered_votes": <int>}]}'
+)
 
 
 class Form20ParseError(Exception):
@@ -56,7 +69,7 @@ class NonForm20PDFError(Form20ParseError):
 
 
 class ScannedPDFError(Form20ParseError):
-    """PDF is image-only and requires OCR."""
+    """PDF is image-only and requires VLM/OCR."""
 
 
 @dataclass
@@ -92,24 +105,14 @@ class Form20Constituency:
     summaries: dict[str, SummaryVoteRow]
 
 
-def _ensure_tesseract() -> bool:
-    if shutil.which("tesseract"):
-        return True
-    if os.name != "nt" and shutil.which("apt-get"):
-        try:
-            subprocess.run(["apt-get", "update", "-qq"], check=False)
-            subprocess.run(["apt-get", "install", "-y", "-qq", "tesseract-ocr"], check=False)
-        except Exception:  # noqa: BLE001
-            pass
-    return shutil.which("tesseract") is not None
-
-
 def _clean_cell(value: str | None) -> str:
     return " ".join(value.split()).strip() if value else ""
 
 
-def _parse_int(value: str | None, *, field_name: str) -> int:
-    cleaned = _clean_cell(value).replace(",", "")
+def _parse_int(value: object, *, field_name: str) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    cleaned = _clean_cell(str(value) if value is not None else "").replace(",", "")
     if cleaned.lower() in ZERO_TOKENS:
         return 0
     if not re.fullmatch(r"-?\d+", cleaned):
@@ -133,37 +136,6 @@ def _extract_metadata(first_page_text: str) -> tuple[str, int | None]:
     if m_el:
         total_electors = int(m_el.group(1).replace(",", ""))
     return constituency, total_electors
-
-
-def _preprocess_ocr_image(pil_img: object) -> object:
-    from PIL import ImageOps  # type: ignore[import-not-found]
-
-    gray = pil_img.convert("L")  # type: ignore[attr-defined]
-    w, h = gray.size
-    cropped = gray.crop((int(w * 0.01), int(h * 0.03), int(w * 0.99), int(h * 0.97)))
-    contrasted = ImageOps.autocontrast(cropped, cutoff=1)
-    return contrasted.point(lambda px: 0 if px < 165 else 255)
-
-
-def _ocr_pdf_pages(pdf_path: Path, max_retries: int = MAX_RETRIES) -> list[str]:
-    attempts = min(max_retries, MAX_RETRIES)
-    last_reason = "tesseract not installed"
-    for _ in range(attempts):
-        try:
-            import pypdfium2 as pdfium  # type: ignore[import-not-found]
-            import pytesseract  # type: ignore[import-not-found]
-
-            pytesseract.get_tesseract_version()
-            doc = pdfium.PdfDocument(str(pdf_path))
-            texts: list[str] = []
-            for page in doc:
-                bitmap = page.render(scale=2.0)
-                pil_img = _preprocess_ocr_image(bitmap.to_pil())
-                texts.append(pytesseract.image_to_string(pil_img, config="--psm 6"))
-            return texts
-        except Exception as exc:  # noqa: BLE001
-            last_reason = f"{type(exc).__name__}: {exc}"
-    raise ScannedPDFError(f"{pdf_path.name} OCR failed ({last_reason})")
 
 
 def _is_main_header_row(row: list[str | None]) -> bool:
@@ -200,8 +172,8 @@ def _normalize_summary_label(label_raw: str) -> str:
     return label_raw
 
 
-def parse_form20_pdf(pdf_path: Path, *, enable_ocr: bool = True) -> Form20Constituency:
-    """Parse a digital Form 20 PDF or run bounded-retry OCR on scanned PDFs."""
+def parse_digital_form20_pdf(pdf_path: Path) -> Form20Constituency:
+    """Parse digital text-table Form 20 PDFs cleanly via pdfplumber."""
     candidates: list[str] = []
     booths: list[BoothVoteRow] = []
     summaries: dict[str, SummaryVoteRow] = {}
@@ -214,15 +186,7 @@ def parse_form20_pdf(pdf_path: Path, *, enable_ocr: bool = True) -> Form20Consti
             raise Form20ParseError(f"{pdf_path.name} has 0 pages")
         first_text = pdf.pages[0].extract_text() or ""
         if not first_text.strip():
-            if enable_ocr:
-                ocr_texts = _ocr_pdf_pages(pdf_path, max_retries=MAX_RETRIES)
-                full_ocr = "\n".join(ocr_texts)
-                ac, _ = _extract_metadata(full_ocr)
-                raise ScannedPDFError(
-                    f"{pdf_path.name} OCR extracted {len(ocr_texts)} pages (ac={ac}); "
-                    "tabular OCR alignment required for Gate 1"
-                )
-            raise ScannedPDFError(f"{pdf_path.name} is a scanned image PDF (no extractable text)")
+            raise ScannedPDFError(f"{pdf_path.name} is a scanned image PDF")
 
         upper_text = first_text.upper()
         if "FORM 20" not in upper_text and "FINAL RESULT SHEET" not in upper_text:
@@ -289,21 +253,10 @@ def parse_form20_pdf(pdf_path: Path, *, enable_ocr: bool = True) -> Form20Consti
                     }
                     tail = row[row_data_start + len(candidates) :]
                     if nota_before_valid:
-                        nota, tv, rej, tot, tend = (
-                            _parse_int(tail[0], field_name=f"{label_raw}:nota"),
-                            _parse_int(tail[1], field_name=f"{label_raw}:tv"),
-                            _parse_int(tail[2], field_name=f"{label_raw}:rej"),
-                            _parse_int(tail[3], field_name=f"{label_raw}:tot"),
-                            _parse_int(tail[4], field_name=f"{label_raw}:tend"),
-                        )
+                        nota, tv, rej, tot, tend = (_parse_int(tail[i], field_name=f"{label_raw}:{i}") for i in range(5))
                     else:
-                        tv, rej, nota, tot, tend = (
-                            _parse_int(tail[0], field_name=f"{label_raw}:tv"),
-                            _parse_int(tail[1], field_name=f"{label_raw}:rej"),
-                            _parse_int(tail[2], field_name=f"{label_raw}:nota"),
-                            _parse_int(tail[3], field_name=f"{label_raw}:tot"),
-                            _parse_int(tail[4], field_name=f"{label_raw}:tend"),
-                        )
+                        tv, rej, nota, tot, tend = (_parse_int(tail[i], field_name=f"{label_raw}:{i}") for i in range(5))
+
                     if re.fullmatch(r"\d+[A-Za-z]?", label_raw):
                         station = _clean_cell(row[1]) if row_data_start == 2 else label_raw
                         booths.append(BoothVoteRow(label_raw, station or label_raw, cand_votes, tv, rej, nota, tot, tend))
@@ -317,6 +270,177 @@ def parse_form20_pdf(pdf_path: Path, *, enable_ocr: bool = True) -> Form20Consti
         raise Form20ParseError(f"No polling-station rows extracted from {pdf_path.name}")
 
     return Form20Constituency(pdf_path.name, constituency_name, total_electors, candidates, booths, summaries)
+
+
+def _install_vlm_deps() -> None:
+    for pkg in ("transformers", "accelerate", "bitsandbytes", "qwen-vl-utils"):
+        mod = pkg.replace("-", "_")
+        try:
+            __import__(mod)
+        except ImportError:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
+
+
+class VLMExtractorBackend:
+    """Key-free VLM/OCR backend with Qwen4-35B-A3B -> Qwen3-VL-8B -> PaddleOCR fallback."""
+
+    def __init__(self, *, skip_model_load: bool = False) -> None:
+        self.backend_name = "none"
+        self.model = None
+        self.processor = None
+        self.paddle_ocr = None
+        if not skip_model_load:
+            self._init_backend()
+
+    def _try_load_hf_vlm(self, model_id: str, *, offload_cpu: bool) -> bool:
+        try:
+            _install_vlm_deps()
+            import torch
+            from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
+
+            bnb_cfg = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_quant_type="nf4",
+            )
+            max_mem = {0: "14GiB", "cpu": "24GiB"} if offload_cpu else {0: "14GiB"}
+            print(f"Attempting to load {model_id} (4-bit, offload_cpu={offload_cpu})...")
+            self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+            self.model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                quantization_config=bnb_cfg,
+                device_map="auto",
+                max_memory=max_mem,
+                trust_remote_code=True,
+            )
+            self.backend_name = model_id
+            print(f"Loaded VLM backend: {model_id}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"Could not load {model_id}: {type(exc).__name__}: {exc}")
+            self.model = None
+            self.processor = None
+            return False
+
+    def _try_load_paddleocr(self) -> bool:
+        try:
+            for pkg in ("paddlepaddle", "paddleocr"):
+                try:
+                    __import__("paddle" if pkg == "paddlepaddle" else pkg)
+                except ImportError:
+                    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
+            from paddleocr import PaddleOCR  # type: ignore[import-not-found]
+
+            self.paddle_ocr = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
+            self.backend_name = "PaddleOCR"
+            print("Loaded fallback backend: PaddleOCR (CPU)")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"Could not load PaddleOCR: {type(exc).__name__}: {exc}")
+            return False
+
+    def _init_backend(self) -> None:
+        if self._try_load_hf_vlm(PRIMARY_VLM_ID, offload_cpu=True):
+            return
+        if self._try_load_hf_vlm(FALLBACK_VLM_ID, offload_cpu=False):
+            return
+        self._try_load_paddleocr()
+
+    def _fallback_from_slow_primary(self) -> None:
+        if self.backend_name == PRIMARY_VLM_ID:
+            print(f"{PRIMARY_VLM_ID} exceeded per-page time budget; falling back to {FALLBACK_VLM_ID}...")
+            self.model = None
+            self.processor = None
+            if not self._try_load_hf_vlm(FALLBACK_VLM_ID, offload_cpu=False):
+                self._try_load_paddleocr()
+
+    def extract_page_json(self, pil_img: object) -> dict[str, object]:
+        if self.model is not None and self.processor is not None:
+            t0 = time.monotonic()
+            messages = [{"role": "user", "content": [{"type": "image", "image": pil_img}, {"type": "text", "text": VLM_FORM20_PROMPT}]}]
+            text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            inputs = self.processor(text=[text], images=[pil_img], padding=True, return_tensors="pt").to(self.model.device)
+            out_ids = self.model.generate(**inputs, max_new_tokens=2048, do_sample=False)
+            gen_ids = out_ids[0][inputs["input_ids"].shape[1] :]
+            raw_out = self.processor.decode(gen_ids, skip_special_tokens=True).strip()
+            if time.monotonic() - t0 > MAX_VLM_PAGE_SECONDS:
+                self._fallback_from_slow_primary()
+            m = re.search(r"\{.*\}", raw_out, re.DOTALL)
+            if not m:
+                raise ScannedPDFError(f"{self.backend_name} did not return JSON")
+            return json.loads(m.group(0))
+
+        if self.paddle_ocr is not None:
+            import numpy as np
+
+            res = self.paddle_ocr.ocr(np.array(pil_img), cls=True)
+            lines = [line[1][0] for page_res in (res or []) for line in (page_res or [])]
+            raise ScannedPDFError(f"PaddleOCR extracted {len(lines)} lines; structured JSON alignment incomplete")
+
+        raise ScannedPDFError("No VLM or PaddleOCR backend available")
+
+
+def parse_vlm_page_dicts(pdf_name: str, page_dicts: list[dict[str, object]]) -> Form20Constituency:
+    """Merge per-page VLM JSON extractions into Form20Constituency for Gate 1."""
+    if not page_dicts:
+        raise ScannedPDFError(f"No VLM pages extracted for {pdf_name}")
+
+    constituency_name = str(page_dicts[0].get("constituency_name") or "UNKNOWN")
+    total_electors_raw = page_dicts[0].get("total_electors")
+    total_electors = _parse_int(total_electors_raw, field_name="total_electors") if total_electors_raw is not None else None
+    candidates = [str(c).strip() for c in (page_dicts[0].get("candidates") or []) if str(c).strip()]
+    if not candidates:
+        raise ScannedPDFError(f"VLM returned no candidate columns for {pdf_name}")
+
+    booths: list[BoothVoteRow] = []
+    summaries: dict[str, SummaryVoteRow] = {}
+    for p_dict in page_dicts:
+        for b in p_dict.get("booths") or []:
+            votes = [_parse_int(v, field_name="vlm_vote") for v in b.get("votes", [])]
+            if len(votes) != len(candidates):
+                raise Form20ParseError(f"VLM booth vote count {len(votes)} != {len(candidates)} candidates")
+            booths.append(
+                BoothVoteRow(
+                    serial_no=str(b.get("serial_no", "")),
+                    polling_station=str(b.get("polling_station", "")),
+                    candidate_votes=dict(zip(candidates, votes)),
+                    total_valid_votes=_parse_int(b.get("total_valid_votes"), field_name="tv"),
+                    rejected_votes=_parse_int(b.get("rejected_votes"), field_name="rej"),
+                    nota=_parse_int(b.get("nota"), field_name="nota"),
+                    total_votes=_parse_int(b.get("total_votes"), field_name="tot"),
+                    tendered_votes=_parse_int(b.get("tendered_votes", 0), field_name="tend"),
+                )
+            )
+        for s in p_dict.get("summaries") or []:
+            votes = [_parse_int(v, field_name="vlm_sum_vote") for v in s.get("votes", [])]
+            if len(votes) != len(candidates):
+                continue
+            norm = _normalize_summary_label(str(s.get("label", "")))
+            summaries[norm] = SummaryVoteRow(
+                label=norm,
+                candidate_votes=dict(zip(candidates, votes)),
+                total_valid_votes=_parse_int(s.get("total_valid_votes"), field_name="sum_tv"),
+                rejected_votes=_parse_int(s.get("rejected_votes"), field_name="sum_rej"),
+                nota=_parse_int(s.get("nota"), field_name="sum_nota"),
+                total_votes=_parse_int(s.get("total_votes"), field_name="sum_tot"),
+                tendered_votes=_parse_int(s.get("tendered_votes", 0), field_name="sum_tend"),
+            )
+
+    if not booths:
+        raise ScannedPDFError(f"VLM extracted 0 booths for {pdf_name}")
+    return Form20Constituency(pdf_name, constituency_name, total_electors, candidates, booths, summaries)
+
+
+def extract_form20_with_vlm(pdf_path: Path, backend: VLMExtractorBackend) -> Form20Constituency:
+    import pypdfium2 as pdfium  # type: ignore[import-not-found]
+
+    doc = pdfium.PdfDocument(str(pdf_path))
+    page_dicts: list[dict[str, object]] = []
+    for page in doc:
+        pil_img = page.render(scale=2.0).to_pil().convert("RGB")
+        page_dicts.append(backend.extract_page_json(pil_img))
+    return parse_vlm_page_dicts(pdf_path.name, page_dicts)
 
 
 def export_form20_outputs(parsed: Form20Constituency, out_dir: Path, *, stem: str | None = None) -> tuple[Path, Path]:
@@ -398,41 +522,6 @@ def _download_pdf(url: str, dest_path: Path, max_retries: int = MAX_RETRIES) -> 
     raise RuntimeError(f"Download failed after {max_retries} attempts ({last_err})")
 
 
-def _discover_additional_portal_pdfs(existing_urls: set[str]) -> list[tuple[str, str]]:
-    """Crawl all district portals on CEO Maharashtra index for any new PDFs."""
-    discovered: list[tuple[str, str]] = []
-    try:
-        idx_resp = requests.get(CEO_FORM20_INDEX_URL, timeout=20, verify=False, headers={"User-Agent": "Mozilla/5.0"})
-        if idx_resp.status_code != 200:
-            return []
-        hrefs = re.findall(r'href=["\']([^"\']+)["\']', idx_resp.text, re.IGNORECASE)
-        seen_hosts: set[str] = set()
-        for href in hrefs:
-            abs_url = urljoin(CEO_FORM20_INDEX_URL, href.strip())
-            host = urlparse(abs_url).netloc.lower()
-            if not (host.endswith(".gov.in") or host.endswith(".nic.in")) or "ceoelection.maharashtra.gov.in" in host:
-                continue
-            if abs_url in seen_hosts:
-                continue
-            seen_hosts.add(abs_url)
-            try:
-                d_resp = requests.get(abs_url, timeout=15, verify=False, headers={"User-Agent": "Mozilla/5.0"})
-                if d_resp.status_code != 200:
-                    continue
-                for pdf_href in re.findall(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', d_resp.text, re.IGNORECASE):
-                    pdf_url = urljoin(abs_url, pdf_href.strip())
-                    if pdf_url not in existing_urls:
-                        existing_urls.add(pdf_url)
-                        stem = Path(urlparse(pdf_url).path).stem
-                        if stem:
-                            discovered.append((stem, pdf_url))
-            except requests.RequestException:
-                continue
-    except requests.RequestException:
-        pass
-    return discovered
-
-
 def _commit_ops(api: HfApi, ops: list[object], commit_message: str, *, dry_run: bool) -> None:
     if not ops:
         return
@@ -446,73 +535,43 @@ def _commit_ops(api: HfApi, ops: list[object], commit_message: str, *, dry_run: 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Resumable Maharashtra Form 20 cloud recovery runner.")
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
+    parser = argparse.ArgumentParser(description="Key-free Kaggle T4 VLM recovery runner for Maharashtra Form 20.")
     parser.add_argument("--limit", type=int, default=BATCH_CHUNK_SIZE)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--skip-portal-crawl", action="store_true")
+    parser.add_argument("--skip-model-load", action="store_true")
     args = parser.parse_args()
 
     start_time = time.monotonic()
-    has_tesseract = _ensure_tesseract()
-    print(f"Tesseract OCR available: {has_tesseract}")
+    api = HfApi(token=_get_hf_token())
 
-    hf_token = _get_hf_token()
-    api = HfApi(token=hf_token)
-
-    try:
-        repo_files = api.list_repo_files(repo_id=HF_REPO_ID, repo_type="dataset")
-    except Exception as exc:  # noqa: BLE001
-        if args.dry_run:
-            print(f"[DRY-RUN] Could not list HF repo ({exc}); proceeding with empty set.")
-            repo_files = []
-        else:
-            raise
-
-    if RECOVERY_SENTINEL_PATH in repo_files and not args.dry_run:
-        print(f"Sentinel {RECOVERY_SENTINEL_PATH} already exists; exiting cleanly.")
+    repo_files = api.list_repo_files(repo_id=HF_REPO_ID, repo_type="dataset")
+    if VLM_SENTINEL_PATH in repo_files and not args.dry_run:
+        print(f"Sentinel {VLM_SENTINEL_PATH} already exists; exiting cleanly.")
         return
-
-    manifest_path = args.manifest
-    if not manifest_path.exists():
-        discovered_m = _find_kaggle_input(manifest_path.name)
-        if discovered_m is not None:
-            manifest_path = discovered_m
-    manifest_urls: set[str] = set()
-    if manifest_path.exists():
-        m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for dist in m_data.get("districts", []):
-            manifest_urls.update(dist.get("pdf_urls", []))
-
-    new_portal_entries = [] if args.skip_portal_crawl else _discover_additional_portal_pdfs(manifest_urls)
-    print(f"Discovered {len(new_portal_entries)} additional portal PDFs beyond initial manifest.")
 
     prefix = f"{FORM20_REPO_PREFIX}/"
     passed_stems = {f[len(prefix) : -len("_booths.csv")] for f in repo_files if f.startswith(prefix) and f.endswith("_booths.csv")}
     error_files = [f for f in repo_files if f.startswith(prefix) and f.endswith("_error.json")]
-    existing_err_stems = {f[len(prefix) : -len("_error.json")] for f in error_files}
-    already_seen = passed_stems | existing_err_stems
 
-    recovery_queue: list[tuple[str, str, bool]] = []
-    seen_new_stems: set[str] = set()
-    for url in sorted(manifest_urls):
-        stem = Path(urlparse(url).path).stem
-        if not stem or stem in already_seen or stem in seen_new_stems:
-            continue
-        seen_new_stems.add(stem)
-        recovery_queue.append((stem, url, False))
+    vlm_queue: list[tuple[str, str, str]] = []
+    if error_files:
+        snap_dir = Path(api.snapshot_download(repo_id=HF_REPO_ID, repo_type="dataset", allow_patterns=[f"{prefix}*_error.json"]))
+        for err_local in sorted((snap_dir / FORM20_REPO_PREFIX).glob("*_error.json")):
+            err_data = json.loads(err_local.read_text(encoding="utf-8"))
+            stem = err_data.get("stem", "")
+            cat = err_data.get("category", "")
+            if not stem or stem in passed_stems or err_data.get("vlm_attempted"):
+                continue
+            if cat in ("scanned_ocr_needed", "failed"):
+                vlm_queue.append((stem, err_data["url"], cat))
 
-    for stem, url in new_portal_entries:
-        if stem not in already_seen and stem not in seen_new_stems:
-            seen_new_stems.add(stem)
-            recovery_queue.append((stem, url, False))
+    print(f"VLM recovery queue: {len(vlm_queue)} (passed={len(passed_stems)}, total_errors={len(error_files)})")
 
-    print(f"Recovery queue size: {len(recovery_queue)} (passed={len(passed_stems)}, errors={len(error_files)})")
-
-    counts = {"passed_gate1": 0, "non_form20": 0, "scanned_ocr_attempted": 0, "still_failed": 0}
+    backend = VLMExtractorBackend(skip_model_load=args.skip_model_load)
+    counts = {"passed_gate1": 0, "non_form20": 0, "vlm_unaligned": 0, "failed": 0}
     total_processed = 0
 
-    with tempfile.TemporaryDirectory(prefix="f20_recovery_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="f20_vlm_") as tmp:
         work_dir = Path(tmp)
         pdf_dir = work_dir / "pdfs"
         out_dir = work_dir / "out"
@@ -520,45 +579,48 @@ def main() -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         idx = 0
-        while idx < len(recovery_queue):
+        while idx < len(vlm_queue):
             if time.monotonic() - start_time >= MAX_RUNTIME_SECONDS:
                 print("Reached 10.5h runtime guard; exiting cleanly so next run resumes.")
                 return
 
-            chunk = recovery_queue[idx : idx + args.limit]
+            chunk = vlm_queue[idx : idx + args.limit]
             idx += len(chunk)
             ops: list[object] = []
 
-            for c_i, (stem, url, had_err_file) in enumerate(chunk, start=1):
+            for c_i, (stem, url, prev_cat) in enumerate(chunk, start=1):
                 if time.monotonic() - start_time >= MAX_RUNTIME_SECONDS:
                     break
                 pdf_path = pdf_dir / f"{stem}.pdf"
                 utc_now = datetime.now(timezone.utc).isoformat()
                 try:
                     _download_pdf(url, pdf_path, max_retries=MAX_RETRIES)
-                    parsed = parse_form20_pdf(pdf_path, enable_ocr=True)
+                    try:
+                        parsed = parse_digital_form20_pdf(pdf_path)
+                    except (ScannedPDFError, Form20ParseError):
+                        parsed = extract_form20_with_vlm(pdf_path, backend)
+
                     validate_form20_checksums(parsed)
                     csv_path, json_path = export_form20_outputs(parsed, out_dir, stem=stem)
                     ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{csv_path.name}", path_or_fileobj=str(csv_path)))
                     ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{json_path.name}", path_or_fileobj=str(json_path)))
-                    if had_err_file:
-                        ops.append(CommitOperationDelete(path_in_repo=f"{prefix}{stem}_error.json"))
+                    ops.append(CommitOperationDelete(path_in_repo=f"{prefix}{stem}_error.json"))
                     counts["passed_gate1"] += 1
-                    print(f"[{idx - len(chunk) + c_i}/{len(recovery_queue)}] PASS {stem} ({len(parsed.booths)} booths)")
+                    print(f"[{idx - len(chunk) + c_i}/{len(vlm_queue)}] PASS {stem} ({len(parsed.booths)} booths)")
                 except NonForm20PDFError as exc:
                     counts["non_form20"] += 1
                     err_path = out_dir / f"{stem}_error.json"
-                    err_path.write_text(json.dumps({"stem": stem, "url": url, "category": "non_form20", "recovery_attempted": True, "error": str(exc), "timestamp_utc": utc_now}, indent=2), encoding="utf-8")
+                    err_path.write_text(json.dumps({"stem": stem, "url": url, "category": "non_form20", "vlm_attempted": True, "vlm_backend": backend.backend_name, "error": str(exc), "timestamp_utc": utc_now}, indent=2), encoding="utf-8")
                     ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{err_path.name}", path_or_fileobj=str(err_path)))
                 except ScannedPDFError as exc:
-                    counts["scanned_ocr_attempted"] += 1
+                    counts["vlm_unaligned"] += 1
                     err_path = out_dir / f"{stem}_error.json"
-                    err_path.write_text(json.dumps({"stem": stem, "url": url, "category": "scanned_ocr_needed", "recovery_attempted": True, "tesseract_used": has_tesseract, "error": str(exc), "timestamp_utc": utc_now}, indent=2), encoding="utf-8")
+                    err_path.write_text(json.dumps({"stem": stem, "url": url, "category": prev_cat, "vlm_attempted": True, "vlm_backend": backend.backend_name, "error": str(exc), "timestamp_utc": utc_now}, indent=2), encoding="utf-8")
                     ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{err_path.name}", path_or_fileobj=str(err_path)))
                 except Exception as exc:  # noqa: BLE001
-                    counts["still_failed"] += 1
+                    counts["failed"] += 1
                     err_path = out_dir / f"{stem}_error.json"
-                    err_path.write_text(json.dumps({"stem": stem, "url": url, "category": "failed", "recovery_attempted": True, "error": f"{type(exc).__name__}: {exc}", "timestamp_utc": utc_now}, indent=2), encoding="utf-8")
+                    err_path.write_text(json.dumps({"stem": stem, "url": url, "category": prev_cat, "vlm_attempted": True, "vlm_backend": backend.backend_name, "error": f"{type(exc).__name__}: {exc}", "timestamp_utc": utc_now}, indent=2), encoding="utf-8")
                     ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{err_path.name}", path_or_fileobj=str(err_path)))
                 finally:
                     if pdf_path.exists():
@@ -566,24 +628,24 @@ def main() -> None:
 
                 total_processed += 1
                 if c_i % CHECKPOINT_EVERY == 0:
-                    _commit_ops(api, ops, f"Recovery checkpoint ({total_processed}/{len(recovery_queue)})", dry_run=args.dry_run)
+                    _commit_ops(api, ops, f"VLM checkpoint ({total_processed}/{len(vlm_queue)})", dry_run=args.dry_run)
 
-            _commit_ops(api, ops, f"Recovery chunk complete ({total_processed}/{len(recovery_queue)})", dry_run=args.dry_run)
+            _commit_ops(api, ops, f"VLM chunk complete ({total_processed}/{len(vlm_queue)})", dry_run=args.dry_run)
             if args.dry_run:
                 break
 
         utc_now = datetime.now(timezone.utc).isoformat()
         hb_path = out_dir / "maharashtra_heartbeat.txt"
-        hb_path.write_text(f"status=recovery_complete\nstate=maharashtra\nrecovery_processed={total_processed}\ntimestamp_utc={utc_now}\n", encoding="utf-8")
-        sentinel_path = out_dir / "FORM20_RECOVERY_COMPLETE.json"
-        sentinel_path.write_text(json.dumps({"state": "maharashtra", "recovery_processed": total_processed, "counts": counts, "tesseract_available": has_tesseract, "completed_utc": utc_now}, indent=2), encoding="utf-8")
+        hb_path.write_text(f"status=vlm_complete\nstate=maharashtra\nvlm_backend={backend.backend_name}\nvlm_processed={total_processed}\ntimestamp_utc={utc_now}\n", encoding="utf-8")
+        sentinel_path = out_dir / "FORM20_VLM_COMPLETE.json"
+        sentinel_path.write_text(json.dumps({"state": "maharashtra", "vlm_backend": backend.backend_name, "vlm_processed": total_processed, "counts": counts, "completed_utc": utc_now}, indent=2), encoding="utf-8")
         _commit_ops(
             api,
             [
                 CommitOperationAdd(path_in_repo=HEARTBEAT_REPO_PATH, path_or_fileobj=str(hb_path)),
-                CommitOperationAdd(path_in_repo=RECOVERY_SENTINEL_PATH, path_or_fileobj=str(sentinel_path)),
+                CommitOperationAdd(path_in_repo=VLM_SENTINEL_PATH, path_or_fileobj=str(sentinel_path)),
             ],
-            f"Mark Maharashtra Form 20 recovery complete ({utc_now})",
+            f"Mark Maharashtra Form 20 VLM recovery complete ({utc_now})",
             dry_run=args.dry_run,
         )
 
