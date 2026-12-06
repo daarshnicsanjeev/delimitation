@@ -135,6 +135,17 @@ def _configure_tesseract(pytesseract_mod: object) -> None:
         pytesseract_mod.pytesseract.tesseract_cmd = str(WINDOWS_TESSERACT_PATH)  # type: ignore[attr-defined]
 
 
+def _preprocess_ocr_image(pil_img: object) -> object:
+    """Convert to grayscale, autocontrast, threshold, and crop outer margins for cleaner OCR."""
+    from PIL import ImageOps  # type: ignore[import-not-found]
+
+    gray = pil_img.convert("L")  # type: ignore[attr-defined]
+    w, h = gray.size
+    cropped = gray.crop((int(w * 0.01), int(h * 0.03), int(w * 0.99), int(h * 0.97)))
+    contrasted = ImageOps.autocontrast(cropped, cutoff=1)
+    return contrasted.point(lambda px: 0 if px < 165 else 255)
+
+
 def ocr_pdf_pages(pdf_path: Path, max_retries: int = MAX_OCR_RETRIES) -> list[list[OcrWord]]:
     """Rasterize scanned PDF pages via pypdfium2 and extract word boxes with pytesseract."""
     attempts = min(max_retries, MAX_OCR_RETRIES)
@@ -150,7 +161,7 @@ def ocr_pdf_pages(pdf_path: Path, max_retries: int = MAX_OCR_RETRIES) -> list[li
             pages_words: list[list[OcrWord]] = []
             for page in doc:
                 bitmap = page.render(scale=2.0)
-                pil_img = bitmap.to_pil()
+                pil_img = _preprocess_ocr_image(bitmap.to_pil())
                 data = pytesseract.image_to_data(
                     pil_img,
                     config="--psm 6",
@@ -301,16 +312,18 @@ def parse_ocr_word_pages(pdf_path: Path, pages_words: list[list[OcrWord]]) -> Fo
 
 
 def _is_main_header_row(row: list[str | None]) -> bool:
-    first = _clean_cell(row[0]).lower() if row else ""
-    return ("serial" in first and "polling" in first) or ("name of assembly segment" in first)
+    head = " ".join(_clean_cell(c).lower() for c in row[:2])
+    return ("polling" in head and ("serial" in head or "sr." in head or "no." in head)) or (
+        "assembly segment" in head or "assembly segments" in head
+    )
 
 
-def _is_candidate_header_row(row: list[str | None], data_start_col: int) -> bool:
-    if len(row) < data_start_col + 6:
+def _is_candidate_header_row(row: list[str | None], data_start_col: int, tail_len: int = 5) -> bool:
+    if len(row) < data_start_col + tail_len + 1:
         return False
     if _clean_cell(row[0]) != "":
         return False
-    cand_slice = row[data_start_col:-5]
+    cand_slice = row[data_start_col:-tail_len]
     if not any(_clean_cell(c) for c in cand_slice):
         return False
     # Skip candidate index subheader row like ['1', '2', '3', ...]
@@ -384,14 +397,25 @@ def parse_form20_pdf(
             )
             for table in clean_page.extract_tables() or []:
                 table_data_start = 2
+                nota_before_valid = False
                 for row in table:
                     if not row or len(row) < 7:
                         continue
                     if _is_main_header_row(row):
-                        first_low = _clean_cell(row[0]).lower()
-                        if "name of assembly segment" in first_low:
+                        head_two = " ".join(_clean_cell(c).lower() for c in row[:2])
+                        if "assembly segment" in head_two or "assembly segments" in head_two:
                             saw_segment_summary_only = True
-                        table_data_start = 2 if (len(row) > 1 and row[1] is None) else 1
+                        # Detect 2-col prefix: either col1 is None (merged header) or S.No. + Sr.No.
+                        table_data_start = (
+                            2
+                            if (
+                                len(row) > 1
+                                and (row[1] is None or "polling" in _clean_cell(row[1]).lower() or "segment" in _clean_cell(row[1]).lower())
+                            )
+                            else 1
+                        )
+                        tail_hdr = " ".join(_clean_cell(c).lower() for c in row[-5:])
+                        nota_before_valid = "nota" not in tail_hdr and "a t o n" not in tail_hdr
                         continue
                     if _is_candidate_header_row(row, table_data_start):
                         if not candidates:
@@ -432,11 +456,18 @@ def parse_form20_pdf(
                         for cand, cell in zip(candidates, row[row_data_start : row_data_start + len(candidates)])
                     }
                     tail = row[row_data_start + len(candidates) :]
-                    total_valid = _parse_int(tail[0], field_name=f"{label_raw}:total_valid_votes")
-                    rejected = _parse_int(tail[1], field_name=f"{label_raw}:rejected_votes")
-                    nota = _parse_int(tail[2], field_name=f"{label_raw}:nota")
-                    total_votes = _parse_int(tail[3], field_name=f"{label_raw}:total_votes")
-                    tendered = _parse_int(tail[4], field_name=f"{label_raw}:tendered_votes")
+                    if nota_before_valid:
+                        nota = _parse_int(tail[0], field_name=f"{label_raw}:nota")
+                        total_valid = _parse_int(tail[1], field_name=f"{label_raw}:total_valid_votes")
+                        rejected = _parse_int(tail[2], field_name=f"{label_raw}:rejected_votes")
+                        total_votes = _parse_int(tail[3], field_name=f"{label_raw}:total_votes")
+                        tendered = _parse_int(tail[4], field_name=f"{label_raw}:tendered_votes")
+                    else:
+                        total_valid = _parse_int(tail[0], field_name=f"{label_raw}:total_valid_votes")
+                        rejected = _parse_int(tail[1], field_name=f"{label_raw}:rejected_votes")
+                        nota = _parse_int(tail[2], field_name=f"{label_raw}:nota")
+                        total_votes = _parse_int(tail[3], field_name=f"{label_raw}:total_votes")
+                        tendered = _parse_int(tail[4], field_name=f"{label_raw}:tendered_votes")
 
                     if re.fullmatch(r"\d+[A-Za-z]?", label_raw):
                         station = _clean_cell(row[1]) if row_data_start == 2 else label_raw

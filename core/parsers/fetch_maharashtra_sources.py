@@ -30,6 +30,11 @@ DATAMEET_MH_FILES = {
 }
 
 CEO_FORM20_INDEX_URL = "https://ceoelection.maharashtra.gov.in/ceo/Form20-AC-Election-2024.aspx"
+EXTRA_FORM20_PORTALS = [
+    "https://ceoelection.maharashtra.gov.in/ceo/Form20-PC-Election-2024.aspx",
+    "https://pune.gov.in/en/document-category/assembly-election-form-20/",
+    "https://mumbaisuburban.gov.in/en/election-2024/",
+]
 
 # Suppress warnings only when explicitly falling back for gov.in portals with incomplete CA chains.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -259,6 +264,76 @@ def discover_form20_links(
         )
 
     return index_result, crawl_results
+
+
+def expand_form20_manifest(manifest_path: Path, *, max_pages_per_portal: int = 10) -> dict[str, object]:
+    """Crawl CEO AC/PC pages + Pune/Mumbai Suburban portals and append new PDFs to manifest."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    existing_urls: set[str] = set()
+    by_url: dict[str, dict[str, object]] = {}
+    for d in manifest.get("districts", []):
+        by_url[d["url"]] = d
+        existing_urls.update(d.get("pdf_urls", []))
+
+    # Gather all district portals from AC index + extra portals
+    _, ac_crawls = discover_form20_links(CEO_FORM20_INDEX_URL, max_districts=60)
+    candidate_portals = [d.district_url for d in ac_crawls] + list(EXTRA_FORM20_PORTALS)
+
+    new_urls_total = 0
+    visited_pages: set[str] = set()
+    for portal_url in dict.fromkeys(candidate_portals):
+        queue = [portal_url]
+        pages_crawled = 0
+        portal_pdfs: list[str] = []
+        last_status = None
+        last_note = ""
+
+        while queue and pages_crawled < max_pages_per_portal:
+            page_url = queue.pop(0)
+            if page_url in visited_pages:
+                continue
+            visited_pages.add(page_url)
+            pages_crawled += 1
+            resp, note = _request_with_retries(page_url, max_retries=2, timeout=20, allow_insecure_fallback=True)
+            if resp is None or resp.status_code != 200:
+                last_status = resp.status_code if resp is not None else None
+                last_note = note
+                continue
+            last_status = resp.status_code
+            last_note = note
+            for pdf_href in re.findall(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', resp.text, re.IGNORECASE):
+                pdf_abs = urljoin(page_url, pdf_href.strip())
+                if pdf_abs not in portal_pdfs:
+                    portal_pdfs.append(pdf_abs)
+            for pg_href in re.findall(r'href=["\']([^"\']+/page/\d+/?[^"\']*)["\']', resp.text, re.IGNORECASE):
+                pg_abs = urljoin(page_url, pg_href.strip())
+                if pg_abs not in visited_pages and pg_abs not in queue:
+                    queue.append(pg_abs)
+
+        added = [u for u in portal_pdfs if u not in existing_urls]
+        existing_urls.update(added)
+        new_urls_total += len(added)
+
+        if portal_url in by_url:
+            entry = by_url[portal_url]
+            entry["pdf_urls"] = list(dict.fromkeys(list(entry.get("pdf_urls", [])) + added))
+            entry["pdf_count"] = len(entry["pdf_urls"])
+            if added:
+                entry["ok"] = True
+        else:
+            manifest.setdefault("districts", []).append(
+                {
+                    "url": portal_url,
+                    "ok": len(portal_pdfs) > 0,
+                    "status_code": last_status,
+                    "pdf_count": len(portal_pdfs),
+                    "pdf_urls": portal_pdfs,
+                    "note": last_note,
+                }
+            )
+
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return {"new_urls_added": new_urls_total, "total_unique_urls": len(existing_urls), "total_portals": len(manifest["districts"])}
 
 
 def fetch_sample_form20_pdfs(

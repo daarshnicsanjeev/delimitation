@@ -1,9 +1,10 @@
 {
-  "generated_utc": "2026-12-06T11:35:09.252020+00:00",
+  "generated_utc": "2026-12-06T11:55:47.631178+00:00",
   "form20": {
-    "total_manifest_stems": 399,
-    "passed_gate1_files": 54,
-    "total_booths_parsed": 16805,
+    "manifest_unique_urls": 568,
+    "manifest_portals": 18,
+    "passed_gate1_files": 57,
+    "total_booths_parsed": 16823,
     "unique_acs_covered_of_288": 18,
     "covered_ac_nos": [
       37,
@@ -68,9 +69,8 @@
     "error_breakdown": {
       "non_form20": 159,
       "scanned_ocr_needed": 148,
-      "failed": 38
+      "failed": 35
     },
-    "recovery_attempted_errors": 186,
     "recovery_sentinel": {
       "state": "maharashtra",
       "recovery_processed": 186,
@@ -269,6 +269,14 @@
         "total_electors": 310357
       },
       {
+        "stem": "2024060521",
+        "year": 2024,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 6,
+        "total_electors": null
+      },
+      {
         "stem": "2024060526",
         "year": 2024,
         "ac_no": 218,
@@ -291,6 +299,14 @@
         "constituency_name": "216-Akole (ST)",
         "booths": 307,
         "total_electors": 261219
+      },
+      {
+        "stem": "2024060538",
+        "year": 2024,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 6,
+        "total_electors": null
       },
       {
         "stem": "2024060543",
@@ -475,6 +491,14 @@
         "constituency_name": "40-Daryapur (SC)",
         "booths": 342,
         "total_electors": 300543
+      },
+      {
+        "stem": "2024122431",
+        "year": 2024,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 6,
+        "total_electors": null
       },
       {
         "stem": "2024122447",
