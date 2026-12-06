@@ -89,3 +89,13 @@ def test_gate3_census_referential_integrity_and_population() -> None:
     assert 0.995 <= ratio <= 1.00, (
         f"Joined 2011 Census population {joined_pop:,} is outside 99.5%-100% of {OFFICIAL_MH_2011_POP:,} ({ratio:.4%})"
     )
+
+    # 3. Verify granular TOT_P / P_SC / P_ST attached onto maharashtra_units.parquet
+    assert {"TOT_P", "P_SC", "P_ST"}.issubset(gdf.columns), "Granular Census columns missing from parquet"
+    assert not gdf["TOT_P"].isna().any(), "Found NaN TOT_P values in parquet"
+    assert (gdf["TOT_P"] >= 0).all() and (gdf["P_SC"] >= 0).all() and (gdf["P_ST"] >= 0).all()
+    parquet_pop = float(gdf["TOT_P"].sum())
+    parquet_ratio = parquet_pop / OFFICIAL_MH_2011_POP
+    assert 0.995 <= parquet_ratio <= 1.0001, (
+        f"Parquet TOT_P {parquet_pop:,.0f} outside 99.5%-100% of {OFFICIAL_MH_2011_POP:,} ({parquet_ratio:.4%})"
+    )

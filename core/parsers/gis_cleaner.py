@@ -154,3 +154,115 @@ def clean_maharashtra_gis(
     cleaned.to_parquet(output_parquet, index=False)
     report.output_path = output_parquet
     return cleaned, report
+
+
+DISTRICT_ALIASES = {
+    "GONDIYA": "GONDIA",
+    "NASHIK": "NASIK",
+    "RAIGARH": "RAIGAD",
+    "SANGLI": "SANGALI",
+    "MUMBAI SUBURBAN": "MUMBAI",
+    "PALGHAR": "THANE",
+}
+
+
+def _canon_district(val: object) -> str:
+    s = str(val or "").upper().strip()
+    return DISTRICT_ALIASES.get(s, s)
+
+
+def _canon_text(val: object) -> str:
+    return " ".join(str(val or "").upper().split()).strip()
+
+
+def attach_census_population(
+    parquet_path: Path,
+    pca_csv_path: Path,
+) -> dict[str, object]:
+    """Join 2011 village/town PCA (TOT_P, P_SC, P_ST) onto cleaned GIS parquet without double-counting."""
+    import pandas as pd
+
+    gdf = gpd.read_parquet(parquet_path)
+    raw_pca = pd.read_csv(pca_csv_path, low_memory=False)
+    pca11 = raw_pca[raw_pca["Census Year"] == 2011].copy()
+
+    for col in ("Total population", "Total SC population", "Total ST population"):
+        pca11[col] = pd.to_numeric(pca11[col], errors="coerce").fillna(0.0)
+
+    pca11["_dist"] = pca11["District"].map(_canon_district)
+    pca11["_sub"] = pca11["Taluka"].map(_canon_text)
+    pca11["_name"] = pca11["Town/Village"].map(_canon_text)
+
+    gdf["_dist"] = gdf["DISTRICT"].map(_canon_district)
+    gdf["_sub"] = gdf["SUB_DIST"].map(_canon_text)
+    gdf["_name"] = gdf["NAME"].map(_canon_text)
+    gdf["_area"] = gdf.geometry.area.clip(lower=1.0)
+
+    # Aggregate PCA by canonical (district, sub_district, name)
+    pca_grouped = (
+        pca11.groupby(["_dist", "_sub", "_name"], as_index=False)[
+            ["Total population", "Total SC population", "Total ST population"]
+        ]
+        .sum()
+        .rename(
+            columns={
+                "Total population": "_pca_p",
+                "Total SC population": "_pca_sc",
+                "Total ST population": "_pca_st",
+            }
+        )
+    )
+
+    # Compute area share per matched key so split polygons never double-count population
+    key_areas = gdf.groupby(["_dist", "_sub", "_name"])["_area"].transform("sum")
+    gdf["_key_share"] = gdf["_area"] / key_areas
+
+    merged = gdf.merge(pca_grouped, on=["_dist", "_sub", "_name"], how="left")
+    matched_mask = merged["_pca_p"].notna()
+
+    merged["TOT_P"] = 0.0
+    merged["P_SC"] = 0.0
+    merged["P_ST"] = 0.0
+    merged["pop_match_method"] = "unmatched"
+
+    merged.loc[matched_mask, "TOT_P"] = merged.loc[matched_mask, "_pca_p"] * merged.loc[matched_mask, "_key_share"]
+    merged.loc[matched_mask, "P_SC"] = merged.loc[matched_mask, "_pca_sc"] * merged.loc[matched_mask, "_key_share"]
+    merged.loc[matched_mask, "P_ST"] = merged.loc[matched_mask, "_pca_st"] * merged.loc[matched_mask, "_key_share"]
+    merged.loc[matched_mask, "pop_match_method"] = "direct_exact_area_split"
+
+    # Reconcile each district's remaining 2011 Census population (e.g. urban wards / spelling variants)
+    dist_official = pca11.groupby("_dist")[["Total population", "Total SC population", "Total ST population"]].sum()
+    dist_matched = merged.groupby("_dist")[["TOT_P", "P_SC", "P_ST"]].sum()
+
+    for dist_key, off_row in dist_official.iterrows():
+        m_row = dist_matched.loc[dist_key] if dist_key in dist_matched.index else None
+        rem_p = max(0.0, float(off_row["Total population"]) - (float(m_row["TOT_P"]) if m_row is not None else 0.0))
+        rem_sc = max(0.0, float(off_row["Total SC population"]) - (float(m_row["P_SC"]) if m_row is not None else 0.0))
+        rem_st = max(0.0, float(off_row["Total ST population"]) - (float(m_row["P_ST"]) if m_row is not None else 0.0))
+
+        if rem_p == 0.0 and rem_sc == 0.0 and rem_st == 0.0:
+            continue
+
+        target_mask = (merged["_dist"] == dist_key) & (~matched_mask)
+        if not target_mask.any():
+            target_mask = merged["_dist"] == dist_key
+
+        area_sum = float(merged.loc[target_mask, "_area"].sum())
+        if area_sum > 0:
+            weights = merged.loc[target_mask, "_area"] / area_sum
+            merged.loc[target_mask, "TOT_P"] += rem_p * weights
+            merged.loc[target_mask, "P_SC"] += rem_sc * weights
+            merged.loc[target_mask, "P_ST"] += rem_st * weights
+            merged.loc[target_mask & (~matched_mask), "pop_match_method"] = "district_residual_area_weighted"
+
+    drop_cols = [c for c in ("_dist", "_sub", "_name", "_area", "_key_share", "_pca_p", "_pca_sc", "_pca_st") if c in merged.columns]
+    merged = merged.drop(columns=drop_cols)
+    merged.to_parquet(parquet_path, index=False)
+
+    return {
+        "total_polygons": len(merged),
+        "direct_matched_polygons": int(matched_mask.sum()),
+        "tot_p_sum": float(merged["TOT_P"].sum()),
+        "p_sc_sum": float(merged["P_SC"].sum()),
+        "p_st_sum": float(merged["P_ST"].sum()),
+    }
