@@ -1,0 +1,800 @@
+{
+  "state": "maharashtra",
+  "ceo_index_urls": [
+    "https://ceoelection.maharashtra.gov.in/ceo/Form20-AC-Election-2024.aspx",
+    "https://ceoelection.maharashtra.gov.in/ceo/Form20-PC-Election-2024.aspx"
+  ],
+  "districts": [
+    {
+      "district": "Ahmednagar",
+      "aliases": [
+        "Ahilyanagar",
+        "Ahmadnagar"
+      ],
+      "candidate_urls": [
+        "https://ahmednagar.nic.in/en/district-election-office-ahmednagar/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://ahmednagar.nic.in/en/district-election-office-ahmednagar/",
+          "status_code": 200,
+          "pdf_count": 208,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 208,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Akola",
+      "aliases": [],
+      "candidate_urls": [
+        "https://akola.gov.in/election-department-akola-2/",
+        "https://akola.gov.in/en/election/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://akola.gov.in/election-department-akola-2/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        },
+        {
+          "url": "https://akola.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 1,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 1,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Amravati",
+      "aliases": [],
+      "candidate_urls": [
+        "https://amravati.gov.in/deo-amravati/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://amravati.gov.in/deo-amravati/",
+          "status_code": 200,
+          "pdf_count": 16,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 16,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Chhatrapati Sambhajinagar",
+      "aliases": [
+        "Aurangabad"
+      ],
+      "candidate_urls": [
+        "https://aurangabad.gov.in/en/election-branch/",
+        "https://chhatrapatisambhajinagar.gov.in/en/election/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://aurangabad.gov.in/en/election-branch/",
+          "status_code": null,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "Failed after 2 attempts (ConnectTimeout: HTTPSConnectionPool(host='aurangabad.gov.in', port=443): Max retries exceeded with url: /en/election-branch/ (Caused by ConnectTimeoutError(<HTTPSConnection(host='aurangabad.gov.in', port=443) at 0x167d2a121b0>, 'Connection to aurangabad.gov.in timed out. (connect timeout=10)')))"
+        },
+        {
+          "url": "https://chhatrapatisambhajinagar.gov.in/en/election/",
+          "status_code": null,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "Failed after 2 attempts (ConnectionError: HTTPSConnectionPool(host='chhatrapatisambhajinagar.gov.in', port=443): Max retries exceeded with url: /en/election/ (Caused by NameResolutionError(\"HTTPSConnection(host='chhatrapatisambhajinagar.gov.in', port=443): Failed to resolve 'chhatrapatisambhajinagar.gov.in' ([Errno 11001] getaddrinfo failed)\")))"
+        }
+      ],
+      "total_pdfs_found": 0,
+      "status": "unreachable"
+    },
+    {
+      "district": "Beed",
+      "aliases": [
+        "Bid"
+      ],
+      "candidate_urls": [
+        "https://beed.gov.in/en/assembly-elections-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://beed.gov.in/en/assembly-elections-2024/",
+          "status_code": 200,
+          "pdf_count": 23,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 23,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Bhandara",
+      "aliases": [],
+      "candidate_urls": [
+        "https://bhandara.gov.in/election-4/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://bhandara.gov.in/election-4/",
+          "status_code": 200,
+          "pdf_count": 54,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 54,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Buldhana",
+      "aliases": [
+        "Buldana"
+      ],
+      "candidate_urls": [
+        "https://buldhana.nic.in/en/election/",
+        "https://buldhana.nic.in/#1536317933709-102afdf2-0c0c"
+      ],
+      "probe_results": [
+        {
+          "url": "https://buldhana.nic.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 95,
+          "new_urls_added": 95,
+          "note": ""
+        },
+        {
+          "url": "https://buldhana.nic.in/#1536317933709-102afdf2-0c0c",
+          "status_code": 200,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 95,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Chandrapur",
+      "aliases": [
+        "Chanda"
+      ],
+      "candidate_urls": [
+        "https://chanda.nic.in/en/election-branch/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://chanda.nic.in/en/election-branch/",
+          "status_code": 200,
+          "pdf_count": 46,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 46,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Dhule",
+      "aliases": [],
+      "candidate_urls": [
+        "https://dhule.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://dhule.gov.in/assembly-election-2024/",
+          "status_code": 200,
+          "pdf_count": 29,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 29,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Gadchiroli",
+      "aliases": [],
+      "candidate_urls": [
+        "https://gadchiroli.gov.in/deo-portal/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://gadchiroli.gov.in/deo-portal/",
+          "status_code": 200,
+          "pdf_count": 5,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 5,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Gondia",
+      "aliases": [
+        "Gondiya"
+      ],
+      "candidate_urls": [
+        "https://gondia.gov.in/en/result-sheet-form-20/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://gondia.gov.in/en/result-sheet-form-20/",
+          "status_code": 200,
+          "pdf_count": 4,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 4,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Hingoli",
+      "aliases": [],
+      "candidate_urls": [
+        "https://hingoli.nic.in/notice_category/news-and-updates/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://hingoli.nic.in/notice_category/news-and-updates/",
+          "status_code": 200,
+          "pdf_count": 14,
+          "new_urls_added": 4,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 14,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Jalgaon",
+      "aliases": [],
+      "candidate_urls": [
+        "https://jalgaon.gov.in/assembly_form-20/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://jalgaon.gov.in/assembly_form-20/",
+          "status_code": 200,
+          "pdf_count": 11,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 11,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Jalna",
+      "aliases": [],
+      "candidate_urls": [
+        "https://jalna.gov.in/en/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://jalna.gov.in/en/assembly-election-2024/",
+          "status_code": 200,
+          "pdf_count": 15,
+          "new_urls_added": 15,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 15,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Kolhapur",
+      "aliases": [],
+      "candidate_urls": [
+        "https://kolhapur.gov.in/en/general-assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://kolhapur.gov.in/en/general-assembly-election-2024/",
+          "status_code": 200,
+          "pdf_count": 10,
+          "new_urls_added": 10,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 10,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Latur",
+      "aliases": [],
+      "candidate_urls": [
+        "https://latur.gov.in/en/election/",
+        "https://latur.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://latur.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 1,
+          "note": ""
+        },
+        {
+          "url": "https://latur.gov.in/assembly-election-2024/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        }
+      ],
+      "total_pdfs_found": 1,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Mumbai City",
+      "aliases": [
+        "Mumbai"
+      ],
+      "candidate_urls": [
+        "https://mumbaicity.gov.in/vidhansabha-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://mumbaicity.gov.in/vidhansabha-2024/",
+          "status_code": 200,
+          "pdf_count": 15,
+          "new_urls_added": 15,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 15,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Mumbai Suburban",
+      "aliases": [],
+      "candidate_urls": [
+        "https://mumbaisuburban.gov.in/en/election-2024/",
+        "https://mumbaisuburban.gov.in/election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://mumbaisuburban.gov.in/en/election-2024/",
+          "status_code": 200,
+          "pdf_count": 117,
+          "new_urls_added": 0,
+          "note": ""
+        },
+        {
+          "url": "https://mumbaisuburban.gov.in/election-2024/",
+          "status_code": 200,
+          "pdf_count": 117,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 117,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Nagpur",
+      "aliases": [],
+      "candidate_urls": [
+        "https://nagpur.gov.in/en/election/",
+        "https://nagpur.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://nagpur.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 2,
+          "new_urls_added": 2,
+          "note": ""
+        },
+        {
+          "url": "https://nagpur.gov.in/assembly-election-2024/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        }
+      ],
+      "total_pdfs_found": 2,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Nanded",
+      "aliases": [],
+      "candidate_urls": [
+        "https://nanded.gov.in/maharashtra-assembly-election-2024-form-20/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://nanded.gov.in/maharashtra-assembly-election-2024-form-20/",
+          "status_code": 200,
+          "pdf_count": 10,
+          "new_urls_added": 10,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 10,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Nandurbar",
+      "aliases": [],
+      "candidate_urls": [
+        "https://nandurbar.gov.in/notice/assembly-general-election-2024-form-20/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://nandurbar.gov.in/notice/assembly-general-election-2024-form-20/",
+          "status_code": 200,
+          "pdf_count": 5,
+          "new_urls_added": 5,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 5,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Nashik",
+      "aliases": [
+        "Nasik"
+      ],
+      "candidate_urls": [
+        "https://nashik.gov.in/en/election/",
+        "https://nashik.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://nashik.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 34,
+          "new_urls_added": 34,
+          "note": ""
+        },
+        {
+          "url": "https://nashik.gov.in/assembly-election-2024/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        }
+      ],
+      "total_pdfs_found": 34,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Dharashiv",
+      "aliases": [
+        "Osmanabad"
+      ],
+      "candidate_urls": [
+        "https://osmanabad.gov.in/en/election/",
+        "https://dharashiv.gov.in/en/election/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://osmanabad.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 1,
+          "note": "ssl_verify=False fallback (incomplete CA chain)"
+        },
+        {
+          "url": "https://dharashiv.gov.in/en/election/",
+          "status_code": null,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "Failed after 2 attempts (ConnectionError: HTTPSConnectionPool(host='dharashiv.gov.in', port=443): Max retries exceeded with url: /en/election/ (Caused by NameResolutionError(\"HTTPSConnection(host='dharashiv.gov.in', port=443): Failed to resolve 'dharashiv.gov.in' ([Errno 11001] getaddrinfo failed)\")))"
+        }
+      ],
+      "total_pdfs_found": 1,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Palghar",
+      "aliases": [],
+      "candidate_urls": [
+        "https://palghar.gov.in/en/election/",
+        "https://palghar.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://palghar.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": ""
+        },
+        {
+          "url": "https://palghar.gov.in/assembly-election-2024/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        }
+      ],
+      "total_pdfs_found": 0,
+      "status": "reachable_empty"
+    },
+    {
+      "district": "Parbhani",
+      "aliases": [],
+      "candidate_urls": [
+        "https://parbhani.gov.in/election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://parbhani.gov.in/election-2024/",
+          "status_code": 200,
+          "pdf_count": 4,
+          "new_urls_added": 4,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 4,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Pune",
+      "aliases": [],
+      "candidate_urls": [
+        "https://pune.gov.in/en/document-category/assembly-election-form-20/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://pune.gov.in/en/document-category/assembly-election-form-20/",
+          "status_code": 200,
+          "pdf_count": 45,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 45,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Raigad",
+      "aliases": [
+        "Raigarh"
+      ],
+      "candidate_urls": [
+        "https://raigad.gov.in/en/notice/vidhansabha-general-election-2024-form-20/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://raigad.gov.in/en/notice/vidhansabha-general-election-2024-form-20/",
+          "status_code": 200,
+          "pdf_count": 8,
+          "new_urls_added": 8,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 8,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Ratnagiri",
+      "aliases": [],
+      "candidate_urls": [
+        "https://ratnagiri.gov.in/elections2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://ratnagiri.gov.in/elections2024/",
+          "status_code": 200,
+          "pdf_count": 12,
+          "new_urls_added": 12,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 12,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Sangli",
+      "aliases": [
+        "Sangali"
+      ],
+      "candidate_urls": [
+        "https://sangli.gov.in/en/election/",
+        "https://sangli.nic.in/en/election/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://sangli.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 1,
+          "note": "ssl_verify=False fallback (incomplete CA chain)"
+        },
+        {
+          "url": "https://sangli.nic.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 1,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Satara",
+      "aliases": [],
+      "candidate_urls": [
+        "https://satara.gov.in/en/election/",
+        "https://satara.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://satara.gov.in/en/election/",
+          "status_code": null,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "Failed after 2 attempts (ConnectTimeout: HTTPSConnectionPool(host='satara.gov.in', port=443): Max retries exceeded with url: /en/election/ (Caused by ConnectTimeoutError(<HTTPSConnection(host='satara.gov.in', port=443) at 0x167d2a10950>, 'Connection to satara.gov.in timed out. (connect timeout=10)')))"
+        },
+        {
+          "url": "https://satara.gov.in/assembly-election-2024/",
+          "status_code": null,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "Failed after 2 attempts (ConnectTimeout: HTTPSConnectionPool(host='satara.gov.in', port=443): Max retries exceeded with url: /assembly-election-2024/ (Caused by ConnectTimeoutError(<HTTPSConnection(host='satara.gov.in', port=443) at 0x167d2a11370>, 'Connection to satara.gov.in timed out. (connect timeout=10)')))"
+        }
+      ],
+      "total_pdfs_found": 0,
+      "status": "unreachable"
+    },
+    {
+      "district": "Sindhudurg",
+      "aliases": [],
+      "candidate_urls": [
+        "https://sindhudurg.nic.in/en/election/",
+        "https://sindhudurg.nic.in/election/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://sindhudurg.nic.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 1,
+          "note": ""
+        },
+        {
+          "url": "https://sindhudurg.nic.in/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 0,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 1,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Solapur",
+      "aliases": [],
+      "candidate_urls": [
+        "https://solapur.gov.in/en/election/",
+        "https://solapur.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://solapur.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 1,
+          "new_urls_added": 1,
+          "note": ""
+        },
+        {
+          "url": "https://solapur.gov.in/assembly-election-2024/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        }
+      ],
+      "total_pdfs_found": 1,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Thane",
+      "aliases": [],
+      "candidate_urls": [
+        "https://thane.nic.in/assembly-election-2024form-20/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://thane.nic.in/assembly-election-2024form-20/",
+          "status_code": 200,
+          "pdf_count": 18,
+          "new_urls_added": 18,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 18,
+      "status": "reachable_with_pdfs"
+    },
+    {
+      "district": "Wardha",
+      "aliases": [],
+      "candidate_urls": [
+        "https://wardha.gov.in/en/election/",
+        "https://wardha.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://wardha.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": ""
+        },
+        {
+          "url": "https://wardha.gov.in/assembly-election-2024/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        }
+      ],
+      "total_pdfs_found": 0,
+      "status": "reachable_empty"
+    },
+    {
+      "district": "Washim",
+      "aliases": [],
+      "candidate_urls": [
+        "https://washim.gov.in/en/election/",
+        "https://washim.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://washim.gov.in/en/election/",
+          "status_code": 200,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": ""
+        },
+        {
+          "url": "https://washim.gov.in/assembly-election-2024/",
+          "status_code": 404,
+          "pdf_count": 0,
+          "new_urls_added": 0,
+          "note": "HTTP 404"
+        }
+      ],
+      "total_pdfs_found": 0,
+      "status": "reachable_empty"
+    },
+    {
+      "district": "Yavatmal",
+      "aliases": [],
+      "candidate_urls": [
+        "https://yavatmal.gov.in/assembly-election-2024/"
+      ],
+      "probe_results": [
+        {
+          "url": "https://yavatmal.gov.in/assembly-election-2024/",
+          "status_code": 200,
+          "pdf_count": 15,
+          "new_urls_added": 15,
+          "note": ""
+        }
+      ],
+      "total_pdfs_found": 15,
+      "status": "reachable_with_pdfs"
+    }
+  ]
+}

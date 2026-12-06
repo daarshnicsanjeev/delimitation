@@ -336,6 +336,121 @@ def expand_form20_manifest(manifest_path: Path, *, max_pages_per_portal: int = 1
     return {"new_urls_added": new_urls_total, "total_unique_urls": len(existing_urls), "total_portals": len(manifest["districts"])}
 
 
+def probe_district_portals(
+    registry_path: Path,
+    manifest_path: Path,
+    *,
+    max_retries: int = 2,
+    timeout_s: int = 10,
+    max_pages_per_url: int = 5,
+) -> dict[str, object]:
+    """Probe all 36 district portals with bounded retries, update registry and manifest."""
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    existing_urls: set[str] = {u for d in manifest.get("districts", []) for u in d.get("pdf_urls", [])}
+    by_url: dict[str, dict[str, object]] = {d["url"]: d for d in manifest.get("districts", [])}
+
+    reachable_with_pdfs: list[str] = []
+    reachable_empty: list[str] = []
+    unreachable: list[str] = []
+    total_new_urls = 0
+
+    for entry in registry.get("districts", []):
+        dist_name = entry["district"]
+        probe_results: list[dict[str, object]] = []
+        dist_pdfs: list[str] = []
+        any_http_200 = False
+
+        for base_url in entry.get("candidate_urls", []):
+            queue = [base_url]
+            visited: set[str] = set()
+            url_pdfs: list[str] = []
+            last_status = None
+            last_note = ""
+
+            while queue and len(visited) < max_pages_per_url:
+                page_url = queue.pop(0)
+                if page_url in visited:
+                    continue
+                visited.add(page_url)
+                resp, note = _request_with_retries(
+                    page_url,
+                    max_retries=min(max_retries, MAX_RETRIES),
+                    timeout=timeout_s,
+                    allow_insecure_fallback=True,
+                )
+                if resp is None or resp.status_code != 200:
+                    last_status = resp.status_code if resp is not None else None
+                    last_note = note
+                    continue
+                any_http_200 = True
+                last_status = resp.status_code
+                last_note = note
+                for pdf_href in re.findall(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', resp.text, re.IGNORECASE):
+                    pdf_abs = urljoin(page_url, pdf_href.strip())
+                    if pdf_abs not in url_pdfs:
+                        url_pdfs.append(pdf_abs)
+                for pg_href in re.findall(r'href=["\']([^"\']+/page/\d+/?[^"\']*)["\']', resp.text, re.IGNORECASE):
+                    pg_abs = urljoin(page_url, pg_href.strip())
+                    if pg_abs not in visited and pg_abs not in queue:
+                        queue.append(pg_abs)
+
+            added = [u for u in url_pdfs if u not in existing_urls]
+            existing_urls.update(added)
+            total_new_urls += len(added)
+            dist_pdfs.extend(url_pdfs)
+
+            probe_results.append(
+                {
+                    "url": base_url,
+                    "status_code": last_status,
+                    "pdf_count": len(url_pdfs),
+                    "new_urls_added": len(added),
+                    "note": last_note,
+                }
+            )
+            if url_pdfs:
+                if base_url in by_url:
+                    m_entry = by_url[base_url]
+                    m_entry["pdf_urls"] = list(dict.fromkeys(list(m_entry.get("pdf_urls", [])) + added))
+                    m_entry["pdf_count"] = len(m_entry["pdf_urls"])
+                    m_entry["ok"] = True
+                else:
+                    new_m = {
+                        "url": base_url,
+                        "ok": True,
+                        "status_code": last_status,
+                        "pdf_count": len(url_pdfs),
+                        "pdf_urls": url_pdfs,
+                        "note": last_note,
+                    }
+                    manifest.setdefault("districts", []).append(new_m)
+                    by_url[base_url] = new_m
+
+        entry["probe_results"] = probe_results
+        entry["total_pdfs_found"] = len(dict.fromkeys(dist_pdfs))
+        if entry["total_pdfs_found"] > 0:
+            entry["status"] = "reachable_with_pdfs"
+            reachable_with_pdfs.append(dist_name)
+        elif any_http_200:
+            entry["status"] = "reachable_empty"
+            reachable_empty.append(dist_name)
+        else:
+            entry["status"] = "unreachable"
+            unreachable.append(dist_name)
+
+    registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return {
+        "total_districts": len(registry.get("districts", [])),
+        "reachable_with_pdfs": reachable_with_pdfs,
+        "reachable_empty": reachable_empty,
+        "unreachable": unreachable,
+        "new_urls_added": total_new_urls,
+        "manifest_total_unique_urls": len(existing_urls),
+    }
+
+
 def fetch_sample_form20_pdfs(
     crawl_results: Iterable[DistrictCrawlResult],
     staging_dir: Path,
