@@ -16,6 +16,7 @@ import urllib3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 
 import requests
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
@@ -341,10 +342,21 @@ class VLMExtractorBackend:
             return False
 
     def _init_backend(self) -> None:
-        if self._try_load_hf_vlm(PRIMARY_VLM_ID, offload_cpu=True):
-            return
-        if self._try_load_hf_vlm(FALLBACK_VLM_ID, offload_cpu=False):
-            return
+        has_cuda = False
+        try:
+            import torch
+
+            has_cuda = bool(torch.cuda.is_available())
+        except Exception:  # noqa: BLE001
+            has_cuda = False
+
+        if has_cuda:
+            if self._try_load_hf_vlm(PRIMARY_VLM_ID, offload_cpu=True):
+                return
+            if self._try_load_hf_vlm(FALLBACK_VLM_ID, offload_cpu=False):
+                return
+        else:
+            print("No CUDA GPU detected; using PaddleOCR CPU backend directly.")
         self._try_load_paddleocr()
 
     def _fallback_from_slow_primary(self) -> None:
@@ -354,6 +366,15 @@ class VLMExtractorBackend:
             self.processor = None
             if not self._try_load_hf_vlm(FALLBACK_VLM_ID, offload_cpu=False):
                 self._try_load_paddleocr()
+
+    def extract_page_ocr_words(self, pil_img: object) -> list[OcrWord]:
+        if self.paddle_ocr is None:
+            raise ScannedPDFError("PaddleOCR backend is not initialized")
+        import numpy as np
+
+        img_arr = np.array(pil_img)
+        res = self.paddle_ocr.ocr(img_arr, cls=True)
+        return _paddle_res_to_ocr_words(res)
 
     def extract_page_json(self, pil_img: object) -> dict[str, object]:
         if self.model is not None and self.processor is not None:
@@ -371,14 +392,201 @@ class VLMExtractorBackend:
                 raise ScannedPDFError(f"{self.backend_name} did not return JSON")
             return json.loads(m.group(0))
 
-        if self.paddle_ocr is not None:
-            import numpy as np
+        raise ScannedPDFError("No VLM backend available for JSON extraction")
 
-            res = self.paddle_ocr.ocr(np.array(pil_img), cls=True)
-            lines = [line[1][0] for page_res in (res or []) for line in (page_res or [])]
-            raise ScannedPDFError(f"PaddleOCR extracted {len(lines)} lines; structured JSON alignment incomplete")
 
-        raise ScannedPDFError("No VLM or PaddleOCR backend available")
+@dataclass
+class OcrWord:
+    """Single OCR word/token with pixel bounding box."""
+
+    text: str
+    left: int
+    top: int
+    width: int
+    height: int
+
+    @property
+    def x_center(self) -> float:
+        return self.left + self.width / 2.0
+
+    @property
+    def y_center(self) -> float:
+        return self.top + self.height / 2.0
+
+
+def _split_box_tokens(text: str, left: int, top: int, width: int, height: int) -> list[OcrWord]:
+    """Split multi-token OCR boxes horizontally so adjacent numbers align to distinct columns."""
+    tokens = [t for t in text.split() if t]
+    if not tokens:
+        return []
+    if len(tokens) == 1:
+        return [OcrWord(text=tokens[0], left=left, top=top, width=max(1, width), height=max(1, height))]
+    total_chars = max(1, sum(len(t) for t in tokens))
+    words: list[OcrWord] = []
+    cursor = float(left)
+    for tok in tokens:
+        tok_w = max(1.0, width * (len(tok) / total_chars))
+        words.append(OcrWord(text=tok, left=int(round(cursor)), top=top, width=int(round(tok_w)), height=max(1, height)))
+        cursor += tok_w
+    return words
+
+
+def _paddle_res_to_ocr_words(res: object) -> list[OcrWord]:
+    """Convert PaddleOCR v2/v3 output into OcrWord bounding boxes."""
+    words: list[OcrWord] = []
+    if not res:
+        return words
+
+    # PaddleOCR v3 dict-like items: [{"dt_polys": ..., "rec_texts": ...}, ...]
+    if isinstance(res, list) and res and isinstance(res[0], dict):
+        for item in res:
+            texts = item.get("rec_texts") or []
+            polys = item.get("rec_polys") or item.get("dt_polys") or []
+            for poly, text in zip(polys, texts):
+                xs = [float(p[0]) for p in poly]
+                ys = [float(p[1]) for p in poly]
+                left, top = int(round(min(xs))), int(round(min(ys)))
+                width, height = max(1, int(round(max(xs) - left))), max(1, int(round(max(ys) - top)))
+                words.extend(_split_box_tokens(str(text), left, top, width, height))
+        return words
+
+    # PaddleOCR v2 nested list: [[[poly, (text, conf)], ...]]
+    for page_res in res if isinstance(res, list) else []:
+        if not page_res:
+            continue
+        for entry in page_res:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            poly, rec = entry[0], entry[1]
+            text = rec[0] if isinstance(rec, (list, tuple)) and rec else str(rec)
+            xs = [float(p[0]) for p in poly]
+            ys = [float(p[1]) for p in poly]
+            left, top = int(round(min(xs))), int(round(min(ys)))
+            width, height = max(1, int(round(max(xs) - left))), max(1, int(round(max(ys) - top)))
+            words.extend(_split_box_tokens(str(text), left, top, width, height))
+    return words
+
+
+def _group_ocr_words_into_rows(words: list[OcrWord]) -> list[list[OcrWord]]:
+    """Group OCR words into horizontal rows using median word height tolerance."""
+    if not words:
+        return []
+    heights = [w.height for w in words if w.height > 0]
+    y_tol = max(8.0, 0.55 * (median(heights) if heights else 16.0))
+    sorted_words = sorted(words, key=lambda w: (w.y_center, w.left))
+    rows: list[list[OcrWord]] = []
+    current_row: list[OcrWord] = [sorted_words[0]]
+    current_y = sorted_words[0].y_center
+
+    for w in sorted_words[1:]:
+        if abs(w.y_center - current_y) <= y_tol:
+            current_row.append(w)
+            current_y = sum(x.y_center for x in current_row) / len(current_row)
+        else:
+            rows.append(sorted(current_row, key=lambda x: x.left))
+            current_row = [w]
+            current_y = w.y_center
+    if current_row:
+        rows.append(sorted(current_row, key=lambda x: x.left))
+    return rows
+
+
+def _is_ocr_numeric_token(text: str) -> bool:
+    cleaned = text.replace(",", "").strip()
+    return cleaned.lower() in ZERO_TOKENS or bool(re.fullmatch(r"\d+", cleaned))
+
+
+def parse_ocr_word_pages(pdf_path: Path, pages_words: list[list[OcrWord]]) -> Form20Constituency:
+    """Align OCR word bounding boxes into Form 20 columns and parse booths/summaries."""
+    page_rows = [_group_ocr_words_into_rows(words) for words in pages_words]
+    full_text = "\n".join(" ".join(w.text for w in row) for rows in page_rows for row in rows)
+    upper_text = full_text.upper()
+    if "FORM 20" not in upper_text and "FINAL RESULT SHEET" not in upper_text:
+        raise ScannedPDFError(f"{pdf_path.name} OCR text did not match Form 20 header")
+
+    constituency_name, total_electors = _extract_metadata(full_text)
+
+    raw_booth_rows: list[tuple[str, str, list[OcrWord]]] = []
+    raw_summary_rows: list[tuple[str, list[OcrWord]]] = []
+    for rows in page_rows:
+        for row in rows:
+            if len(row) < 8:
+                continue
+            row_text = " ".join(w.text for w in row)
+            low = row_text.lower()
+            if "total" in low and any(k in low for k in ("evm", "postal", "polled")):
+                num_words = [w for w in row if _is_ocr_numeric_token(w.text)]
+                if len(num_words) >= 7:
+                    raw_summary_rows.append((_normalize_summary_label(row_text), num_words))
+                continue
+
+            first_tok = row[0].text.strip()
+            if re.fullmatch(r"\d+[A-Za-z]?", first_tok):
+                rest_nums = [w for w in row[1:] if _is_ocr_numeric_token(w.text)]
+                if rest_nums and rest_nums[0].text.strip() == first_tok and len(rest_nums) >= 8:
+                    station_tok = rest_nums[0].text.strip()
+                    val_words = rest_nums[1:]
+                else:
+                    station_tok = first_tok
+                    val_words = rest_nums
+                if len(val_words) >= 7:
+                    raw_booth_rows.append((first_tok, station_tok, val_words))
+
+    if not raw_booth_rows:
+        raise ScannedPDFError(
+            f"{pdf_path.name} OCR extracted {len(pages_words)} pages (ac={constituency_name}); "
+            "no aligned booth rows detected"
+        )
+
+    width_counts: dict[int, int] = {}
+    for _, _, vals in raw_booth_rows:
+        width_counts[len(vals)] = width_counts.get(len(vals), 0) + 1
+    target_cols = max(width_counts, key=lambda k: width_counts[k])
+    if target_cols < 6:
+        raise ScannedPDFError(f"{pdf_path.name} OCR detected too few numeric columns ({target_cols})")
+
+    col_xs: list[list[float]] = [[] for _ in range(target_cols)]
+    for _, _, vals in raw_booth_rows:
+        if len(vals) == target_cols:
+            for ci, w in enumerate(vals):
+                col_xs[ci].append(w.x_center)
+    col_centers = [median(xs) for xs in col_xs if xs]
+    if len(col_centers) != target_cols:
+        raise ScannedPDFError(f"{pdf_path.name} OCR column centers incomplete")
+
+    num_candidates = target_cols - 5
+    candidates = [f"Candidate_{i}" for i in range(1, num_candidates + 1)]
+
+    def _align_values(val_words: list[OcrWord]) -> list[int]:
+        slots: list[int | None] = [None] * target_cols
+        for w in val_words:
+            nearest = min(range(target_cols), key=lambda ci: abs(w.x_center - col_centers[ci]))
+            if slots[nearest] is None:
+                slots[nearest] = _parse_int(w.text, field_name="ocr_cell")
+        return [0 if v is None else v for v in slots]
+
+    booths: list[BoothVoteRow] = []
+    for serial_no, station, val_words in raw_booth_rows:
+        nums = _align_values(val_words)
+        cand_votes = dict(zip(candidates, nums[:num_candidates]))
+        tv, rej, nota, tot, tend = nums[num_candidates:]
+        booths.append(BoothVoteRow(serial_no, station, cand_votes, tv, rej, nota, tot, tend))
+
+    summaries: dict[str, SummaryVoteRow] = {}
+    for label, val_words in raw_summary_rows:
+        nums = _align_values(val_words)
+        cand_votes = dict(zip(candidates, nums[:num_candidates]))
+        tv, rej, nota, tot, tend = nums[num_candidates:]
+        summaries[label] = SummaryVoteRow(label, cand_votes, tv, rej, nota, tot, tend)
+
+    return Form20Constituency(
+        source_pdf=pdf_path.name,
+        constituency_name=constituency_name,
+        total_electors=total_electors,
+        candidates=candidates,
+        booths=booths,
+        summaries=summaries,
+    )
 
 
 def parse_vlm_page_dicts(pdf_name: str, page_dicts: list[dict[str, object]]) -> Form20Constituency:
@@ -436,6 +644,13 @@ def extract_form20_with_vlm(pdf_path: Path, backend: VLMExtractorBackend) -> For
     import pypdfium2 as pdfium  # type: ignore[import-not-found]
 
     doc = pdfium.PdfDocument(str(pdf_path))
+    if backend.backend_name == "PaddleOCR":
+        pages_words = [
+            backend.extract_page_ocr_words(page.render(scale=2.5).to_pil().convert("RGB"))
+            for page in doc
+        ]
+        return parse_ocr_word_pages(pdf_path, pages_words)
+
     page_dicts: list[dict[str, object]] = []
     for page in doc:
         pil_img = page.render(scale=2.0).to_pil().convert("RGB")
