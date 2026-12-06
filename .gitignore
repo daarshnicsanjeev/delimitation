@@ -7,3 +7,4 @@ states/*/data/raw/*
 !states/*/data/raw/.gitkeep
 states/*/data/cleaned/*
 !states/*/data/cleaned/.gitkeep
+states/*/data/_hf_cache/

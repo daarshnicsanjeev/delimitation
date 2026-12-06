@@ -1,0 +1,527 @@
+{
+  "generated_utc": "2026-12-06T07:47:27.815716+00:00",
+  "form20": {
+    "total_manifest_stems": 399,
+    "passed_gate1_files": 54,
+    "total_booths_parsed": 16805,
+    "unique_acs_covered_of_288": 18,
+    "covered_ac_nos": [
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      216,
+      217,
+      218,
+      219,
+      220,
+      221,
+      222,
+      223,
+      224,
+      225,
+      226,
+      227
+    ],
+    "missing_ac_count_of_288": 270,
+    "covered_districts": [
+      "AHMADNAGAR",
+      "AMRAVATI"
+    ],
+    "districts_without_clean_form20": [
+      "AKOLA",
+      "AURANGABAD",
+      "BHANDARA",
+      "BID",
+      "BULDANA",
+      "CHANDRAPUR",
+      "DHULE",
+      "GADCHIROLI",
+      "GONDIYA *",
+      "HINGOLI *",
+      "JALGAON",
+      "JALNA",
+      "KOLHAPUR",
+      "LATUR",
+      "MUMBAI",
+      "MUMBAI (SUBURBAN) *",
+      "NAGPUR",
+      "NANDED",
+      "NANDURBAR *",
+      "NASHIK",
+      "OSMANABAD",
+      "PARBHANI",
+      "PUNE",
+      "RAIGARH",
+      "RATNAGIRI",
+      "SANGLI",
+      "SATARA",
+      "SINDHUDURG",
+      "SOLAPUR",
+      "THANE",
+      "WARDHA",
+      "WASHIM *",
+      "YAVATMAL"
+    ],
+    "error_breakdown": {
+      "non_form20": 159,
+      "scanned_ocr_needed": 148,
+      "failed": 38
+    },
+    "parsed_constituencies": [
+      {
+        "stem": "2018022715-3",
+        "year": 2018,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 360,
+        "total_electors": 288401
+      },
+      {
+        "stem": "2018022719",
+        "year": 2018,
+        "ac_no": 216,
+        "constituency_name": "216 Akole Assembly Constituency",
+        "booths": 302,
+        "total_electors": null
+      },
+      {
+        "stem": "2018022722",
+        "year": 2018,
+        "ac_no": 218,
+        "constituency_name": "218 Shirdi Assembly Constituency",
+        "booths": 252,
+        "total_electors": null
+      },
+      {
+        "stem": "2018022742-1",
+        "year": 2018,
+        "ac_no": 219,
+        "constituency_name": "219 Kopargaon Assembly Constituency",
+        "booths": 262,
+        "total_electors": null
+      },
+      {
+        "stem": "2018022746-1",
+        "year": 2018,
+        "ac_no": 217,
+        "constituency_name": "217 Sangamner Assembly Constituency",
+        "booths": 265,
+        "total_electors": null
+      },
+      {
+        "stem": "2018022746-2",
+        "year": 2018,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 352,
+        "total_electors": 308531
+      },
+      {
+        "stem": "2018022755",
+        "year": 2018,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 345,
+        "total_electors": 290920
+      },
+      {
+        "stem": "2018022763-2",
+        "year": 2018,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 335,
+        "total_electors": 288301
+      },
+      {
+        "stem": "2018022774-2",
+        "year": 2018,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 259,
+        "total_electors": 261021
+      },
+      {
+        "stem": "2018022775",
+        "year": 2018,
+        "ac_no": null,
+        "constituency_name": "UNKNOWN",
+        "booths": 297,
+        "total_electors": 267550
+      },
+      {
+        "stem": "2018022789-1",
+        "year": 2018,
+        "ac_no": 221,
+        "constituency_name": "221 Newasa Assembly Constituency",
+        "booths": 264,
+        "total_electors": null
+      },
+      {
+        "stem": "20191031100",
+        "year": 2019,
+        "ac_no": 227,
+        "constituency_name": "227-Karjat jamkhed",
+        "booths": 353,
+        "total_electors": 320069
+      },
+      {
+        "stem": "2019103111",
+        "year": 2019,
+        "ac_no": 216,
+        "constituency_name": "216-Akole",
+        "booths": 307,
+        "total_electors": 254204
+      },
+      {
+        "stem": "2019103120-1",
+        "year": 2019,
+        "ac_no": 223,
+        "constituency_name": "223-Rahuri",
+        "booths": 307,
+        "total_electors": 291474
+      },
+      {
+        "stem": "2019103120",
+        "year": 2019,
+        "ac_no": 221,
+        "constituency_name": "221-Nevasa",
+        "booths": 269,
+        "total_electors": 262770
+      },
+      {
+        "stem": "2019103127-1",
+        "year": 2019,
+        "ac_no": 224,
+        "constituency_name": "224-Parner",
+        "booths": 365,
+        "total_electors": 319848
+      },
+      {
+        "stem": "2019103127",
+        "year": 2019,
+        "ac_no": 219,
+        "constituency_name": "219-Kopargaon",
+        "booths": 269,
+        "total_electors": 264832
+      },
+      {
+        "stem": "2019103130",
+        "year": 2019,
+        "ac_no": 218,
+        "constituency_name": "218-Shirdi",
+        "booths": 270,
+        "total_electors": 262686
+      },
+      {
+        "stem": "2019103159",
+        "year": 2019,
+        "ac_no": 220,
+        "constituency_name": "220-Shrirampur",
+        "booths": 310,
+        "total_electors": 287325
+      },
+      {
+        "stem": "2019103165",
+        "year": 2019,
+        "ac_no": 222,
+        "constituency_name": "222-Shevgaon",
+        "booths": 361,
+        "total_electors": 340860
+      },
+      {
+        "stem": "2019103188",
+        "year": 2019,
+        "ac_no": 225,
+        "constituency_name": "225-Ahmednagar City",
+        "booths": 289,
+        "total_electors": 289629
+      },
+      {
+        "stem": "2019103191",
+        "year": 2019,
+        "ac_no": 217,
+        "constituency_name": "217-Sangamner",
+        "booths": 278,
+        "total_electors": 269689
+      },
+      {
+        "stem": "2019103196",
+        "year": 2019,
+        "ac_no": 226,
+        "constituency_name": "226-Shrigonda",
+        "booths": 344,
+        "total_electors": 310357
+      },
+      {
+        "stem": "2024060526",
+        "year": 2024,
+        "ac_no": 218,
+        "constituency_name": "218-Shirdi (Gen)",
+        "booths": 270,
+        "total_electors": 280601
+      },
+      {
+        "stem": "2024060528",
+        "year": 2024,
+        "ac_no": 224,
+        "constituency_name": "224-Parner (Gen)",
+        "booths": 365,
+        "total_electors": 342995
+      },
+      {
+        "stem": "2024060537",
+        "year": 2024,
+        "ac_no": 216,
+        "constituency_name": "216-Akole (ST)",
+        "booths": 307,
+        "total_electors": 261219
+      },
+      {
+        "stem": "2024060543",
+        "year": 2024,
+        "ac_no": 221,
+        "constituency_name": "221-Nevasa (Gen)",
+        "booths": 270,
+        "total_electors": 275241
+      },
+      {
+        "stem": "2024060544",
+        "year": 2024,
+        "ac_no": 220,
+        "constituency_name": "220-Shrirampur (SC)",
+        "booths": 311,
+        "total_electors": 302499
+      },
+      {
+        "stem": "2024060561",
+        "year": 2024,
+        "ac_no": 222,
+        "constituency_name": "222-Shevgaon (Gen)",
+        "booths": 365,
+        "total_electors": 362227
+      },
+      {
+        "stem": "2024060571",
+        "year": 2024,
+        "ac_no": 225,
+        "constituency_name": "225-Ahmednagar City (Gen)",
+        "booths": 288,
+        "total_electors": 302696
+      },
+      {
+        "stem": "2024060572",
+        "year": 2024,
+        "ac_no": 223,
+        "constituency_name": "223-Rahuri (Gen)",
+        "booths": 307,
+        "total_electors": 312872
+      },
+      {
+        "stem": "2024060576",
+        "year": 2024,
+        "ac_no": 227,
+        "constituency_name": "227-Karjat Jamkhed (Gen)",
+        "booths": 356,
+        "total_electors": 337623
+      },
+      {
+        "stem": "2024060582",
+        "year": 2024,
+        "ac_no": 226,
+        "constituency_name": "226-Shrigonda (Gen)",
+        "booths": 345,
+        "total_electors": 330521
+      },
+      {
+        "stem": "2024060584",
+        "year": 2024,
+        "ac_no": 217,
+        "constituency_name": "217-Sangamner (Gen)",
+        "booths": 278,
+        "total_electors": 280567
+      },
+      {
+        "stem": "2024060586",
+        "year": 2024,
+        "ac_no": 219,
+        "constituency_name": "219-Kopargaon (Gen)",
+        "booths": 272,
+        "total_electors": 279940
+      },
+      {
+        "stem": "2024112930",
+        "year": 2024,
+        "ac_no": 223,
+        "constituency_name": "223-RAHURI",
+        "booths": 308,
+        "total_electors": 325166
+      },
+      {
+        "stem": "2024112931",
+        "year": 2024,
+        "ac_no": 219,
+        "constituency_name": "219-KOPARGAON",
+        "booths": 272,
+        "total_electors": 289962
+      },
+      {
+        "stem": "2024112932",
+        "year": 2024,
+        "ac_no": 220,
+        "constituency_name": "220-SHRIRAMPUR (SC)",
+        "booths": 311,
+        "total_electors": 309518
+      },
+      {
+        "stem": "2024112948",
+        "year": 2024,
+        "ac_no": 221,
+        "constituency_name": "221-NEVASA",
+        "booths": 276,
+        "total_electors": 283489
+      },
+      {
+        "stem": "2024112951",
+        "year": 2024,
+        "ac_no": 217,
+        "constituency_name": "217-SANGAMNER",
+        "booths": 288,
+        "total_electors": 289934
+      },
+      {
+        "stem": "2024112954",
+        "year": 2024,
+        "ac_no": 218,
+        "constituency_name": "218-SHIRDI",
+        "booths": 271,
+        "total_electors": 293252
+      },
+      {
+        "stem": "2024112960",
+        "year": 2024,
+        "ac_no": 222,
+        "constituency_name": "222-SHEVGAON",
+        "booths": 368,
+        "total_electors": 375466
+      },
+      {
+        "stem": "2024112983",
+        "year": 2024,
+        "ac_no": 225,
+        "constituency_name": "225-AHMEDNAGAR CITY",
+        "booths": 297,
+        "total_electors": 317397
+      },
+      {
+        "stem": "2024112985",
+        "year": 2024,
+        "ac_no": 224,
+        "constituency_name": "224-PARNER",
+        "booths": 366,
+        "total_electors": 352291
+      },
+      {
+        "stem": "2024112991",
+        "year": 2024,
+        "ac_no": 227,
+        "constituency_name": "227-KARJAT JAMKHED",
+        "booths": 356,
+        "total_electors": 348007
+      },
+      {
+        "stem": "2024112996",
+        "year": 2024,
+        "ac_no": 216,
+        "constituency_name": "216-AKOLE (ST)",
+        "booths": 307,
+        "total_electors": 268040
+      },
+      {
+        "stem": "2024112998",
+        "year": 2024,
+        "ac_no": 226,
+        "constituency_name": "226-SHRIGONDA",
+        "booths": 345,
+        "total_electors": 341040
+      },
+      {
+        "stem": "2024122417",
+        "year": 2024,
+        "ac_no": 41,
+        "constituency_name": "41-Melghat (ST)",
+        "booths": 354,
+        "total_electors": 287206
+      },
+      {
+        "stem": "2024122420",
+        "year": 2024,
+        "ac_no": 40,
+        "constituency_name": "40-Daryapur (SC)",
+        "booths": 342,
+        "total_electors": 300543
+      },
+      {
+        "stem": "2024122447",
+        "year": 2024,
+        "ac_no": 42,
+        "constituency_name": "42-Achalpur (Gen)",
+        "booths": 309,
+        "total_electors": 281286
+      },
+      {
+        "stem": "2024122448",
+        "year": 2024,
+        "ac_no": 37,
+        "constituency_name": "37-Badnera (Gen)",
+        "booths": 337,
+        "total_electors": 338363
+      },
+      {
+        "stem": "2024122462",
+        "year": 2024,
+        "ac_no": 38,
+        "constituency_name": "38-Amravati (Gen)",
+        "booths": 322,
+        "total_electors": 346688
+      },
+      {
+        "stem": "2024122469",
+        "year": 2024,
+        "ac_no": 39,
+        "constituency_name": "39-Teosa (Gen)",
+        "booths": 319,
+        "total_electors": 284681
+      },
+      {
+        "stem": "2025020397",
+        "year": 2025,
+        "ac_no": 223,
+        "constituency_name": "223-RAHURI",
+        "booths": 308,
+        "total_electors": 325166
+      }
+    ]
+  },
+  "gis": {
+    "total_polygons": 48926,
+    "crs": "{\"$schema\": \"https://proj.org/schemas/v0.7/projjson.schema.json\", \"type\": \"ProjectedCRS\", \"name\": \"WGS 84 / UTM zone 43N\", \"base_crs\": {\"type\": \"GeographicCRS\", \"name\": \"WGS 84\", \"datum_ensemble\": {\"name\": \"World Geodetic System 1984 ensemble\", \"members\": [{\"name\": \"World Geodetic System 1984 (Transit)\"}, {\"name\": \"World Geodetic System 1984 (G730)\"}, {\"name\": \"World Geodetic System 1984 (G873)\"}, {\"name\": \"World Geodetic System 1984 (G1150)\"}, {\"name\": \"World Geodetic System 1984 (G1674)\"}, {\"name\": \"World Geodetic System 1984 (G1762)\"}, {\"name\": \"World Geodetic System 1984 (G2139)\"}, {\"name\": \"World Geodetic System 1984 (G2296)\"}], \"ellipsoid\": {\"name\": \"WGS 84\", \"semi_major_axis\": 6378137, \"inverse_flattening\": 298.257223563}, \"accuracy\": \"2.0\", \"id\": {\"authority\": \"EPSG\", \"code\": 6326}}, \"coordinate_system\": {\"subtype\": \"ellipsoidal\", \"axis\": [{\"name\": \"Geodetic latitude\", \"abbreviation\": \"Lat\", \"direction\": \"north\", \"unit\": \"degree\"}, {\"name\": \"Geodetic longitude\", \"abbreviation\": \"Lon\", \"direction\": \"east\", \"unit\": \"degree\"}]}, \"id\": {\"authority\": \"EPSG\", \"code\": 4326}}, \"conversion\": {\"name\": \"UTM zone 43N\", \"method\": {\"name\": \"Transverse Mercator\", \"id\": {\"authority\": \"EPSG\", \"code\": 9807}}, \"parameters\": [{\"name\": \"Latitude of natural origin\", \"value\": 0, \"unit\": \"degree\", \"id\": {\"authority\": \"EPSG\", \"code\": 8801}}, {\"name\": \"Longitude of natural origin\", \"value\": 75, \"unit\": \"degree\", \"id\": {\"authority\": \"EPSG\", \"code\": 8802}}, {\"name\": \"Scale factor at natural origin\", \"value\": 0.9996, \"unit\": \"unity\", \"id\": {\"authority\": \"EPSG\", \"code\": 8805}}, {\"name\": \"False easting\", \"value\": 500000, \"unit\": \"metre\", \"id\": {\"authority\": \"EPSG\", \"code\": 8806}}, {\"name\": \"False northing\", \"value\": 0, \"unit\": \"metre\", \"id\": {\"authority\": \"EPSG\", \"code\": 8807}}]}, \"coordinate_system\": {\"subtype\": \"Cartesian\", \"axis\": [{\"name\": \"Easting\", \"abbreviation\": \"E\", \"direction\": \"east\", \"unit\": \"metre\"}, {\"name\": \"Northing\", \"abbreviation\": \"N\", \"direction\": \"north\", \"unit\": \"metre\"}]}, \"scope\": \"Navigation and medium accuracy spatial referencing.\", \"area\": \"Between 72\\u00b0E and 78\\u00b0E, northern hemisphere between equator and 84\\u00b0N, onshore and offshore. China. India. Kazakhstan. Kyrgyzstan. Maldives. Pakistan. Russian Federation. Tajikistan. Uzbekistan.\", \"bbox\": {\"south_latitude\": 0, \"west_longitude\": 72, \"north_latitude\": 84, \"east_longitude\": 78}, \"id\": {\"authority\": \"EPSG\", \"code\": 32643}}",
+    "valid_rate": 1.0
+  },
+  "census_2011": {
+    "tot_p_sum": 112374333.00000001,
+    "p_sc_sum": 13275898.0,
+    "p_st_sum": 10510213.0,
+    "match_method_counts": {
+      "direct_exact_area_split": 36724,
+      "district_residual_area_weighted": 12197,
+      "unmatched": 5
+    }
+  },
+  "gate4_spatial_containment": {
+    "ac_polygons_available": 302,
+    "form20_booths_contained_pct": 100.0
+  }
+}

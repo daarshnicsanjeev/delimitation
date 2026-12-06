@@ -56,8 +56,8 @@ def validate_form20_checksums(parsed: Form20Constituency) -> None:
                 f"Booth {booth.serial_no} votes {booth.total_votes} exceed constituency electors {parsed.total_electors}"
             )
 
-    evm_summary = parsed.summaries.get("Total EVM Votes")
-    assert evm_summary is not None, "Missing 'Total EVM Votes' summary row"
+    evm_summary = parsed.summaries.get("Total EVM Votes") or parsed.summaries.get("Total Votes Polled")
+    assert evm_summary is not None, "Missing 'Total EVM Votes' or 'Total Votes Polled' summary row"
 
     for cand in parsed.candidates:
         col_sum = sum(b.candidate_votes[cand] for b in parsed.booths)
