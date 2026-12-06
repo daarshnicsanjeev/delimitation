@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -210,8 +211,10 @@ HEARTBEAT_REPO_PATH = "maharashtra/maharashtra_heartbeat.txt"
 FORM20_REPO_PREFIX = "maharashtra/form20"
 DEFAULT_MANIFEST_PATH = Path("/kaggle/input/mh-raw-data/maharashtra_form20_manifest.json")
 MAX_RETRIES = 5
-DEFAULT_BATCH_LIMIT = 100
+BATCH_CHUNK_SIZE = 100
+DEFAULT_BATCH_LIMIT = BATCH_CHUNK_SIZE
 CHECKPOINT_EVERY = 10
+MAX_RUNTIME_SECONDS = 10.5 * 3600
 
 
 def _find_kaggle_input(filename: str) -> Path | None:
@@ -339,7 +342,7 @@ def _completed_stems_from_hf(repo_files: list[str]) -> set[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Resumable Maharashtra Form 20 batch processor.")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
-    parser.add_argument("--limit", type=int, default=DEFAULT_BATCH_LIMIT)
+    parser.add_argument("--limit", type=int, default=BATCH_CHUNK_SIZE)
     parser.add_argument("--dry-run", action="store_true", help="Run locally without committing to HF.")
     parser.add_argument(
         "--simulate-complete",
@@ -348,21 +351,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    start_time = time.monotonic()
     hf_token = _get_hf_token()
     api = HfApi(token=hf_token)
-
-    try:
-        repo_files = api.list_repo_files(repo_id=HF_REPO_ID, repo_type="dataset")
-    except Exception as exc:  # noqa: BLE001
-        if args.dry_run:
-            print(f"[DRY-RUN] Could not list HF repo ({exc}); assuming empty checkpoint set.")
-            repo_files = []
-        else:
-            raise
-
-    if SENTINEL_REPO_PATH in repo_files and not args.dry_run:
-        print(f"Sentinel {SENTINEL_REPO_PATH} already exists; exiting cleanly.")
-        return
 
     manifest_path = args.manifest
     if not manifest_path.exists():
@@ -373,13 +364,6 @@ def main() -> None:
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
     all_entries = _extract_manifest_urls(manifest_path)
-    completed_stems = _completed_stems_from_hf(repo_files)
-    unprocessed = [(stem, url) for stem, url in all_entries if stem not in completed_stems]
-
-    print(
-        f"Manifest PDFs: {len(all_entries)} | Already checkpointed: {len(completed_stems)} | "
-        f"Remaining: {len(unprocessed)}"
-    )
 
     counts = {
         "passed_gate1": 0,
@@ -387,8 +371,9 @@ def main() -> None:
         "non_form20": 0,
         "failed": 0,
     }
+    total_processed_this_run = 0
+    chunk_num = 0
 
-    batch = [] if args.simulate_complete else unprocessed[: args.limit]
     with tempfile.TemporaryDirectory(prefix="f20_batch_") as tmp:
         work_dir = Path(tmp)
         pdf_dir = work_dir / "pdfs"
@@ -396,122 +381,177 @@ def main() -> None:
         pdf_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        pending_uploads: list[tuple[Path, str]] = []
+        while True:
+            elapsed = time.monotonic() - start_time
+            if elapsed >= MAX_RUNTIME_SECONDS:
+                print(
+                    f"Elapsed runtime {elapsed / 3600:.2f}h reached {MAX_RUNTIME_SECONDS / 3600:.2f}h cap; "
+                    "stopping cleanly for next run."
+                )
+                break
 
-        for idx, (stem, url) in enumerate(batch, start=1):
-            pdf_path = pdf_dir / f"{stem}.pdf"
-            utc_now = datetime.now(timezone.utc).isoformat()
             try:
-                _download_pdf(url, pdf_path, max_retries=MAX_RETRIES)
-                parsed = parse_form20_pdf(pdf_path, max_retries=MAX_RETRIES)
-                validate_form20_checksums(parsed)
-                csv_path, json_path = export_form20_outputs(parsed, out_dir, stem=stem)
-                pending_uploads.append((csv_path, f"{FORM20_REPO_PREFIX}/{csv_path.name}"))
-                pending_uploads.append((json_path, f"{FORM20_REPO_PREFIX}/{json_path.name}"))
-                counts["passed_gate1"] += 1
-                print(f"[{idx}/{len(batch)}] PASS {stem} ({len(parsed.booths)} booths)")
-            except ScannedPDFError as exc:
-                counts["scanned_ocr_needed"] += 1
-                err_path = out_dir / f"{stem}_error.json"
-                err_path.write_text(
-                    json.dumps(
-                        {
-                            "stem": stem,
-                            "url": url,
-                            "category": "scanned_ocr_needed",
-                            "error": str(exc),
-                            "timestamp_utc": utc_now,
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                pending_uploads.append((err_path, f"{FORM20_REPO_PREFIX}/{err_path.name}"))
-                print(f"[{idx}/{len(batch)}] SCANNED {stem}: {exc}")
-            except NonForm20PDFError as exc:
-                counts["non_form20"] += 1
-                err_path = out_dir / f"{stem}_error.json"
-                err_path.write_text(
-                    json.dumps(
-                        {
-                            "stem": stem,
-                            "url": url,
-                            "category": "non_form20",
-                            "error": str(exc),
-                            "timestamp_utc": utc_now,
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                pending_uploads.append((err_path, f"{FORM20_REPO_PREFIX}/{err_path.name}"))
-                print(f"[{idx}/{len(batch)}] NON_FORM20 {stem}: {exc}")
-            except (Form20ParseError, AssertionError, Exception) as exc:  # noqa: BLE001
-                counts["failed"] += 1
-                err_path = out_dir / f"{stem}_error.json"
-                err_path.write_text(
-                    json.dumps(
-                        {
-                            "stem": stem,
-                            "url": url,
-                            "category": "failed",
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "timestamp_utc": utc_now,
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                pending_uploads.append((err_path, f"{FORM20_REPO_PREFIX}/{err_path.name}"))
-                print(f"[{idx}/{len(batch)}] FAIL {stem}: {type(exc).__name__}: {exc}")
-            finally:
-                if pdf_path.exists():
-                    pdf_path.unlink()
+                repo_files = api.list_repo_files(repo_id=HF_REPO_ID, repo_type="dataset")
+            except Exception as exc:  # noqa: BLE001
+                if args.dry_run:
+                    print(f"[DRY-RUN] Could not list HF repo ({exc}); assuming empty checkpoint set.")
+                    repo_files = []
+                else:
+                    raise
 
-            if idx % CHECKPOINT_EVERY == 0:
+            if SENTINEL_REPO_PATH in repo_files and not args.dry_run:
+                print(f"Sentinel {SENTINEL_REPO_PATH} already exists; exiting cleanly.")
+                return
+
+            completed_stems = _completed_stems_from_hf(repo_files)
+            unprocessed = [(stem, url) for stem, url in all_entries if stem not in completed_stems]
+
+            print(
+                f"Manifest PDFs: {len(all_entries)} | Already checkpointed: {len(completed_stems)} | "
+                f"Remaining: {len(unprocessed)}"
+            )
+
+            batch = [] if args.simulate_complete else unprocessed[: args.limit]
+            pending_uploads: list[tuple[Path, str]] = []
+
+            if not batch:
+                utc_now = datetime.now(timezone.utc).isoformat()
+                hb_path = out_dir / "maharashtra_heartbeat.txt"
+                hb_path.write_text(
+                    f"status=complete\nstate=maharashtra\nbatch_processed={total_processed_this_run}\ntimestamp_utc={utc_now}\n",
+                    encoding="utf-8",
+                )
+                pending_uploads.append((hb_path, HEARTBEAT_REPO_PATH))
+
+                sentinel_path = out_dir / "FORM20_BATCH_COMPLETE.json"
+                sentinel_payload = {
+                    "state": "maharashtra",
+                    "total_urls": len(all_entries),
+                    "previously_checkpointed": len(completed_stems),
+                    "run_counts": counts,
+                    "completed_utc": utc_now,
+                }
+                sentinel_path.write_text(json.dumps(sentinel_payload, indent=2), encoding="utf-8")
+                pending_uploads.append((sentinel_path, SENTINEL_REPO_PATH))
                 _commit_files_to_hf(
                     api,
                     pending_uploads,
-                    f"Checkpoint Form 20 batch ({idx}/{len(batch)})",
+                    f"Mark Maharashtra Form 20 batch complete ({utc_now})",
                     dry_run=args.dry_run,
                 )
+                print(f"All manifest PDFs processed; uploaded sentinel {SENTINEL_REPO_PATH}.")
+                break
 
-        _commit_files_to_hf(
-            api,
-            pending_uploads,
-            f"Final checkpoint Form 20 batch ({len(batch)} processed)",
-            dry_run=args.dry_run,
-        )
+            chunk_num += 1
+            print(f"--- Starting chunk {chunk_num} ({len(batch)} PDFs) ---")
 
-        # Update heartbeat
-        utc_now = datetime.now(timezone.utc).isoformat()
-        hb_path = out_dir / "maharashtra_heartbeat.txt"
-        hb_path.write_text(
-            f"status=running\nstate=maharashtra\nbatch_processed={len(batch)}\ntimestamp_utc={utc_now}\n",
-            encoding="utf-8",
-        )
-        pending_uploads.append((hb_path, HEARTBEAT_REPO_PATH))
+            for idx, (stem, url) in enumerate(batch, start=1):
+                if time.monotonic() - start_time >= MAX_RUNTIME_SECONDS:
+                    print("Approaching 10.5h runtime cap mid-chunk; flushing checkpoints and exiting cleanly.")
+                    break
 
-        remaining_after = 0 if args.simulate_complete else max(0, len(unprocessed) - len(batch))
-        if remaining_after == 0:
-            sentinel_path = out_dir / "FORM20_BATCH_COMPLETE.json"
-            sentinel_payload = {
-                "state": "maharashtra",
-                "total_urls": len(all_entries),
-                "previously_checkpointed": len(completed_stems),
-                "batch_counts": counts,
-                "completed_utc": utc_now,
-            }
-            sentinel_path.write_text(json.dumps(sentinel_payload, indent=2), encoding="utf-8")
-            pending_uploads.append((sentinel_path, SENTINEL_REPO_PATH))
-            print(f"All manifest PDFs processed; prepared sentinel {SENTINEL_REPO_PATH}.")
+                pdf_path = pdf_dir / f"{stem}.pdf"
+                utc_now = datetime.now(timezone.utc).isoformat()
+                try:
+                    _download_pdf(url, pdf_path, max_retries=MAX_RETRIES)
+                    parsed = parse_form20_pdf(pdf_path, max_retries=MAX_RETRIES)
+                    validate_form20_checksums(parsed)
+                    csv_path, json_path = export_form20_outputs(parsed, out_dir, stem=stem)
+                    pending_uploads.append((csv_path, f"{FORM20_REPO_PREFIX}/{csv_path.name}"))
+                    pending_uploads.append((json_path, f"{FORM20_REPO_PREFIX}/{json_path.name}"))
+                    counts["passed_gate1"] += 1
+                    print(f"[c{chunk_num} {idx}/{len(batch)}] PASS {stem} ({len(parsed.booths)} booths)")
+                except ScannedPDFError as exc:
+                    counts["scanned_ocr_needed"] += 1
+                    err_path = out_dir / f"{stem}_error.json"
+                    err_path.write_text(
+                        json.dumps(
+                            {
+                                "stem": stem,
+                                "url": url,
+                                "category": "scanned_ocr_needed",
+                                "error": str(exc),
+                                "timestamp_utc": utc_now,
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    pending_uploads.append((err_path, f"{FORM20_REPO_PREFIX}/{err_path.name}"))
+                    print(f"[c{chunk_num} {idx}/{len(batch)}] SCANNED {stem}: {exc}")
+                except NonForm20PDFError as exc:
+                    counts["non_form20"] += 1
+                    err_path = out_dir / f"{stem}_error.json"
+                    err_path.write_text(
+                        json.dumps(
+                            {
+                                "stem": stem,
+                                "url": url,
+                                "category": "non_form20",
+                                "error": str(exc),
+                                "timestamp_utc": utc_now,
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    pending_uploads.append((err_path, f"{FORM20_REPO_PREFIX}/{err_path.name}"))
+                    print(f"[c{chunk_num} {idx}/{len(batch)}] NON_FORM20 {stem}: {exc}")
+                except (Form20ParseError, AssertionError, Exception) as exc:  # noqa: BLE001
+                    counts["failed"] += 1
+                    err_path = out_dir / f"{stem}_error.json"
+                    err_path.write_text(
+                        json.dumps(
+                            {
+                                "stem": stem,
+                                "url": url,
+                                "category": "failed",
+                                "error": f"{type(exc).__name__}: {exc}",
+                                "timestamp_utc": utc_now,
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    pending_uploads.append((err_path, f"{FORM20_REPO_PREFIX}/{err_path.name}"))
+                    print(f"[c{chunk_num} {idx}/{len(batch)}] FAIL {stem}: {type(exc).__name__}: {exc}")
+                finally:
+                    if pdf_path.exists():
+                        pdf_path.unlink()
 
-        _commit_files_to_hf(
-            api,
-            pending_uploads,
-            f"Update Maharashtra heartbeat ({utc_now})",
-            dry_run=args.dry_run,
-        )
+                total_processed_this_run += 1
+
+                if idx % CHECKPOINT_EVERY == 0:
+                    _commit_files_to_hf(
+                        api,
+                        pending_uploads,
+                        f"Checkpoint Form 20 chunk {chunk_num} ({idx}/{len(batch)})",
+                        dry_run=args.dry_run,
+                    )
+
+            _commit_files_to_hf(
+                api,
+                pending_uploads,
+                f"Final checkpoint Form 20 chunk {chunk_num} ({len(batch)} processed)",
+                dry_run=args.dry_run,
+            )
+
+            utc_now = datetime.now(timezone.utc).isoformat()
+            hb_path = out_dir / "maharashtra_heartbeat.txt"
+            hb_path.write_text(
+                f"status=running\nstate=maharashtra\nbatch_processed={total_processed_this_run}\ntimestamp_utc={utc_now}\n",
+                encoding="utf-8",
+            )
+            _commit_files_to_hf(
+                api,
+                [(hb_path, HEARTBEAT_REPO_PATH)],
+                f"Update Maharashtra heartbeat ({utc_now})",
+                dry_run=args.dry_run,
+            )
+
+            if args.dry_run:
+                print("[DRY-RUN] Stopping after 1 chunk.")
+                break
 
 
 if __name__ == "__main__":
