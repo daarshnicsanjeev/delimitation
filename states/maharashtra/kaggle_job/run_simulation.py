@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
+import io
 import json
 import math
 import os
@@ -39,17 +41,24 @@ FORM20_REPO_PREFIX = "maharashtra/form20"
 
 PRIMARY_VLM_ID = "Qwen/Qwen4-35B-A3B"
 FALLBACK_VLM_ID = "Qwen/Qwen3-VL-8B-Instruct"
+OPENROUTER_FREE_VISION_MODELS = [
+    "google/gemma-4-26b-a4b-it:free",
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+]
 
 MAX_RETRIES = 5
 BATCH_CHUNK_SIZE = 25
-CHECKPOINT_EVERY = 10
+CHECKPOINT_EVERY = 5
 MAX_RUNTIME_SECONDS = 10.5 * 3600
 MAX_VLM_PAGE_SECONDS = 90.0
 ZERO_TOKENS = {"", "-", "--", "nil", "nill", "na", "n.a."}
 
 VLM_FORM20_PROMPT = (
     "You are reading a scanned Indian Election Form 20 (Final Result Sheet), possibly with mixed "
-    "Marathi/Devanagari and English text. Extract ONLY valid JSON with no markdown fences:\n"
+    "Marathi/Devanagari and English text. If this page is NOT a Form 20 result table (e.g. a notice, "
+    'cover page, or map), return ONLY {"non_form20": true}. Otherwise extract ONLY valid JSON with no markdown fences:\n'
     '{"constituency_name": "<AC No-Name or UNKNOWN>", "total_electors": <int or null>, '
     '"candidates": ["<cand1>", ...], '
     '"booths": [{"serial_no": "<str>", "polling_station": "<str>", "votes": [<int>, ...], '
@@ -290,6 +299,9 @@ class VLMExtractorBackend:
         self.model = None
         self.processor = None
         self.paddle_ocr = None
+        self.openrouter_key: str | None = None
+        self.openrouter_models: list[str] = []
+        self._or_model_idx = 0
         if not skip_model_load:
             self._init_backend()
 
@@ -357,7 +369,35 @@ class VLMExtractorBackend:
             print(f"Could not load PaddleOCR: {type(exc).__name__}: {exc}")
             return False
 
+    def _try_init_openrouter(self) -> bool:
+        key = _get_openrouter_key()
+        if not key:
+            return False
+        models = list(OPENROUTER_FREE_VISION_MODELS)
+        try:
+            resp = requests.get("https://openrouter.ai/api/v1/models", timeout=20)
+            if resp.status_code == 200:
+                live = [
+                    m["id"]
+                    for m in resp.json().get("data", [])
+                    if ":free" in m.get("id", "") and "image" in (m.get("architecture") or {}).get("input_modalities", [])
+                ]
+                for mid in live:
+                    if mid not in models:
+                        models.append(mid)
+        except Exception:  # noqa: BLE001
+            pass
+        if not models:
+            return False
+        self.openrouter_key = key
+        self.openrouter_models = models
+        self.backend_name = f"OpenRouter:{models[0]}"
+        print(f"Initialized OpenRouter free-tier vision backend ({len(models)} :free models available, primary={models[0]})")
+        return True
+
     def _init_backend(self) -> None:
+        if self._try_init_openrouter():
+            return
         has_cuda = False
         try:
             import torch
@@ -399,6 +439,56 @@ class VLMExtractorBackend:
         return _paddle_res_to_ocr_words(res)
 
     def extract_page_json(self, pil_img: object) -> dict[str, object]:
+        if self.openrouter_key and self.openrouter_models:
+            img = pil_img.copy()  # type: ignore[attr-defined]
+            if max(img.size) > 1600:
+                img.thumbnail((1600, 1600))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            headers = {
+                "Authorization": f"Bearer {self.openrouter_key}",
+                "Content-Type": "application/json",
+            }
+            last_err = ""
+            for attempt in range(MAX_RETRIES):
+                model_id = self.openrouter_models[(self._or_model_idx + attempt) % len(self.openrouter_models)]
+                payload = {
+                    "model": model_id,
+                    "temperature": 0,
+                    "max_tokens": 4096,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": VLM_FORM20_PROMPT},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            ],
+                        }
+                    ],
+                }
+                try:
+                    resp = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=90)
+                    if resp.status_code == 200:
+                        content = resp.json()["choices"][0]["message"]["content"]
+                        if isinstance(content, list):
+                            raw_out = "".join(str(p.get("text", "")) for p in content if isinstance(p, dict)).strip()
+                        else:
+                            raw_out = str(content).strip()
+                        m = re.search(r"\{.*\}", raw_out, re.DOTALL)
+                        if not m:
+                            last_err = f"{model_id} returned non-JSON"
+                            continue
+                        self.backend_name = f"OpenRouter:{model_id}"
+                        self._or_model_idx = self.openrouter_models.index(model_id)
+                        return json.loads(m.group(0))
+                    last_err = f"{model_id} HTTP {resp.status_code}: {resp.text[:160]}"
+                    if resp.status_code in (429, 502, 503):
+                        time.sleep(min(8.0, 1.5 * (attempt + 1)))
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"{model_id} {type(exc).__name__}: {exc}"
+            raise ScannedPDFError(f"OpenRouter :free failed after {MAX_RETRIES} attempts ({last_err})")
+
         if self.model is not None and self.processor is not None:
             t0 = time.monotonic()
             messages = [{"role": "user", "content": [{"type": "image", "image": pil_img}, {"type": "text", "text": VLM_FORM20_PROMPT}]}]
@@ -676,9 +766,19 @@ def extract_form20_with_vlm(pdf_path: Path, backend: VLMExtractorBackend) -> For
         return parse_ocr_word_pages(pdf_path, pages_words)
 
     page_dicts: list[dict[str, object]] = []
-    for page in doc:
+    non_form20_head = 0
+    for idx, page in enumerate(doc):
         pil_img = page.render(scale=2.0).to_pil().convert("RGB")
-        page_dicts.append(backend.extract_page_json(pil_img))
+        p_dict = backend.extract_page_json(pil_img)
+        if p_dict.get("non_form20"):
+            if idx < 2:
+                non_form20_head += 1
+            if idx == 1 and non_form20_head == 2:
+                raise NonForm20PDFError(f"{pdf_path.name} flagged non-Form 20 on first 2 pages")
+            continue
+        page_dicts.append(p_dict)
+    if not page_dicts:
+        raise NonForm20PDFError(f"{pdf_path.name} flagged non-Form 20 on all pages")
     return parse_vlm_page_dicts(pdf_path.name, page_dicts)
 
 
@@ -742,6 +842,30 @@ def _get_hf_token() -> str | None:
     fallback_path = _find_kaggle_input("hf_token.txt")
     if fallback_path is not None:
         return fallback_path.read_text(encoding="utf-8").strip()
+    return None
+
+
+def _get_openrouter_key() -> str | None:
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+
+        token = UserSecretsClient().get_secret("OPENROUTER_API_KEY")
+        if token and token.strip():
+            return token.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    if os.getenv("OPENROUTER_API_KEY"):
+        return os.environ["OPENROUTER_API_KEY"].strip()
+    fallback_path = _find_kaggle_input("openrouter_api_key.txt")
+    if fallback_path is not None:
+        txt = fallback_path.read_text(encoding="utf-8").strip()
+        if txt:
+            return txt
+    local_dev = Path("states/maharashtra/data/raw/openrouter_api_key.txt")
+    if local_dev.exists():
+        txt = local_dev.read_text(encoding="utf-8").strip()
+        if txt:
+            return txt
     return None
 
 
