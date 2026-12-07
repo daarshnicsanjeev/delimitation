@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,8 @@ FORM20_REPO_PREFIX = "maharashtra/form20"
 
 PRIMARY_VLM_ID = "Qwen/Qwen4-35B-A3B"
 FALLBACK_VLM_ID = "Qwen/Qwen3-VL-8B-Instruct"
+OLLAMA_MODEL = "glm-ocr"
+OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 OPENROUTER_FREE_VISION_MODELS = [
     "google/gemma-4-26b-a4b-it:free",
     "google/gemma-4-31b-it:free",
@@ -295,10 +298,12 @@ class VLMExtractorBackend:
     """Key-free VLM/OCR backend with Qwen4-35B-A3B -> Qwen3-VL-8B -> PaddleOCR fallback."""
 
     def __init__(self, *, skip_model_load: bool = False) -> None:
+        self.skip_model_load = skip_model_load
         self.backend_name = "none"
         self.model = None
         self.processor = None
         self.paddle_ocr = None
+        self.ollama_model: str | None = None
         self.openrouter_key: str | None = None
         self.openrouter_models: list[str] = []
         self._or_model_idx = 0
@@ -349,11 +354,19 @@ class VLMExtractorBackend:
 
             last_exc: Exception | None = None
             for kwargs in (
-                {"use_textline_orientation": True, "lang": "en", "enable_mkldnn": False},
+                {
+                    "ocr_version": "PP-OCRv4",
+                    "use_doc_orientation_classify": False,
+                    "use_doc_unwarping": False,
+                    "use_textline_orientation": False,
+                    "enable_mkldnn": False,
+                    "lang": "en",
+                },
+                {"ocr_version": "PP-OCRv4", "use_textline_orientation": False, "enable_mkldnn": False, "lang": "en"},
+                {"use_textline_orientation": False, "lang": "en", "enable_mkldnn": False},
                 {"lang": "en", "enable_mkldnn": False},
-                {"use_textline_orientation": True, "lang": "en"},
                 {"lang": "en"},
-                {"use_angle_cls": True, "lang": "en"},
+                {"use_angle_cls": False, "lang": "en"},
             ):
                 try:
                     self.paddle_ocr = PaddleOCR(**kwargs)
@@ -362,8 +375,9 @@ class VLMExtractorBackend:
                     last_exc = exc
             if self.paddle_ocr is None:
                 raise last_exc or RuntimeError("PaddleOCR initialization failed")
-            self.backend_name = "PaddleOCR"
-            print("Loaded fallback backend: PaddleOCR (CPU)")
+            if self.backend_name == "none":
+                self.backend_name = "PP-OCRv4_mobile"
+            print("Loaded PP-OCRv4_mobile backend (CPU)")
             return True
         except Exception as exc:  # noqa: BLE001
             print(f"Could not load PaddleOCR: {type(exc).__name__}: {exc}")
@@ -395,9 +409,43 @@ class VLMExtractorBackend:
         print(f"Initialized OpenRouter free-tier vision backend ({len(models)} :free models available, primary={models[0]})")
         return True
 
+    def _try_init_ollama(self) -> bool:
+        try:
+            if shutil.which("ollama") is None:
+                print("Installing Ollama CLI in container...")
+                subprocess.check_call(["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"])
+            ready = False
+            try:
+                if requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=2).status_code == 200:
+                    ready = True
+            except Exception:  # noqa: BLE001
+                ready = False
+            if not ready:
+                subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(30):
+                    try:
+                        if requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=2).status_code == 200:
+                            ready = True
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(1.0)
+            if not ready:
+                raise RuntimeError("Ollama server failed to start within 30s")
+            tags = [m.get("name", "") for m in requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=10).json().get("models", [])]
+            if not any(t == OLLAMA_MODEL or t.startswith(f"{OLLAMA_MODEL}:") for t in tags):
+                print(f"Pulling Ollama model: {OLLAMA_MODEL}...")
+                subprocess.check_call(["ollama", "pull", OLLAMA_MODEL])
+            self.ollama_model = OLLAMA_MODEL
+            self.backend_name = f"Ollama:{OLLAMA_MODEL}"
+            print(f"Loaded Ollama CPU vision backend: {OLLAMA_MODEL}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print(f"Could not initialize Ollama ({OLLAMA_MODEL}): {type(exc).__name__}: {exc}")
+            self.ollama_model = None
+            return False
+
     def _init_backend(self) -> None:
-        if self._try_init_openrouter():
-            return
         has_cuda = False
         try:
             import torch
@@ -411,8 +459,9 @@ class VLMExtractorBackend:
                 return
             if self._try_load_hf_vlm(FALLBACK_VLM_ID, offload_cpu=False):
                 return
-        else:
-            print("No CUDA GPU detected; using PaddleOCR CPU backend directly.")
+        if self._try_init_ollama():
+            return
+        print("Falling back to PP-OCRv4_mobile CPU backend.")
         self._try_load_paddleocr()
 
     def _fallback_from_slow_primary(self) -> None:
@@ -439,6 +488,29 @@ class VLMExtractorBackend:
         return _paddle_res_to_ocr_words(res)
 
     def extract_page_json(self, pil_img: object) -> dict[str, object]:
+        if self.ollama_model:
+            img = pil_img.copy()  # type: ignore[attr-defined]
+            if max(img.size) > 1400:
+                img.thumbnail((1400, 1400))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            payload = {
+                "model": self.ollama_model,
+                "prompt": VLM_FORM20_PROMPT,
+                "images": [b64],
+                "stream": False,
+                "options": {"temperature": 0, "num_predict": 4096},
+            }
+            resp = requests.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload, timeout=180)
+            if resp.status_code != 200:
+                raise ScannedPDFError(f"Ollama HTTP {resp.status_code}: {resp.text[:160]}")
+            raw_out = str(resp.json().get("response", "")).strip()
+            m = re.search(r"\{.*\}", raw_out, re.DOTALL)
+            if not m:
+                raise ScannedPDFError(f"Ollama:{self.ollama_model} returned non-JSON")
+            return json.loads(m.group(0))
+
         if self.openrouter_key and self.openrouter_models:
             img = pil_img.copy()  # type: ignore[attr-defined]
             if max(img.size) > 1600:
@@ -758,9 +830,9 @@ def extract_form20_with_vlm(pdf_path: Path, backend: VLMExtractorBackend) -> For
     import pypdfium2 as pdfium  # type: ignore[import-not-found]
 
     doc = pdfium.PdfDocument(str(pdf_path))
-    if backend.backend_name == "PaddleOCR":
+    if backend.paddle_ocr is not None and not backend.ollama_model and backend.model is None:
         pages_words = [
-            backend.extract_page_ocr_words(page.render(scale=2.5).to_pil().convert("RGB"))
+            backend.extract_page_ocr_words(page.render(scale=1.8).to_pil().convert("RGB"))
             for page in doc
         ]
         return parse_ocr_word_pages(pdf_path, pages_words)
@@ -768,8 +840,17 @@ def extract_form20_with_vlm(pdf_path: Path, backend: VLMExtractorBackend) -> For
     page_dicts: list[dict[str, object]] = []
     non_form20_head = 0
     for idx, page in enumerate(doc):
-        pil_img = page.render(scale=2.0).to_pil().convert("RGB")
-        p_dict = backend.extract_page_json(pil_img)
+        pil_img = page.render(scale=1.8).to_pil().convert("RGB")
+        try:
+            p_dict = backend.extract_page_json(pil_img)
+        except Exception as exc:  # noqa: BLE001
+            if not backend.skip_model_load and (backend.paddle_ocr is not None or backend._try_load_paddleocr()):
+                pages_words = [
+                    backend.extract_page_ocr_words(p.render(scale=1.8).to_pil().convert("RGB"))
+                    for p in doc
+                ]
+                return parse_ocr_word_pages(pdf_path, pages_words)
+            raise ScannedPDFError(str(exc)) from exc
         if p_dict.get("non_form20"):
             if idx < 2:
                 non_form20_head += 1
@@ -930,6 +1011,8 @@ def main() -> None:
                 err_data.get("vlm_attempted")
                 and err_data.get("vlm_backend") not in (None, "", "none")
                 and "ConvertPirAttribute2RuntimeAttribute" not in prev_err
+                and "HTTP 429" not in prev_err
+                and "OpenRouter :free failed" not in prev_err
             ):
                 continue
             if cat in ("scanned_ocr_needed", "failed"):
