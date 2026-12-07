@@ -326,6 +326,8 @@ class VLMExtractorBackend:
 
     def _try_load_paddleocr(self) -> bool:
         try:
+            os.environ.setdefault("FLAGS_enable_pir_api", "0")
+            os.environ.setdefault("FLAGS_enable_pir_in_executor", "0")
             for pkg in ("paddlepaddle", "paddleocr"):
                 try:
                     __import__("paddle" if pkg == "paddlepaddle" else pkg)
@@ -335,6 +337,8 @@ class VLMExtractorBackend:
 
             last_exc: Exception | None = None
             for kwargs in (
+                {"use_textline_orientation": True, "lang": "en", "enable_mkldnn": False},
+                {"lang": "en", "enable_mkldnn": False},
                 {"use_textline_orientation": True, "lang": "en"},
                 {"lang": "en"},
                 {"use_angle_cls": True, "lang": "en"},
@@ -797,7 +801,12 @@ def main() -> None:
             cat = err_data.get("category", "")
             if not stem or stem in passed_stems:
                 continue
-            if err_data.get("vlm_attempted") and err_data.get("vlm_backend") not in (None, "", "none"):
+            prev_err = str(err_data.get("error", ""))
+            if (
+                err_data.get("vlm_attempted")
+                and err_data.get("vlm_backend") not in (None, "", "none")
+                and "ConvertPirAttribute2RuntimeAttribute" not in prev_err
+            ):
                 continue
             if cat in ("scanned_ocr_needed", "failed"):
                 vlm_queue.append((stem, err_data["url"], cat))
