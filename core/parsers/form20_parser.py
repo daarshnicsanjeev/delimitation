@@ -339,11 +339,11 @@ def _is_placeholder_row(row: list[str | None], data_start_col: int) -> bool:
 
 def _normalize_summary_label(label_raw: str) -> str:
     low = label_raw.lower()
-    if "evm" in low:
+    if "evm" in low or "polling station" in low:
         return "Total EVM Votes"
     if "postal" in low:
         return "Total Postal Ballot Votes"
-    if "total" in low and ("polled" in low or "votes" in low):
+    if low.strip() == "total" or ("total" in low and ("polled" in low or "votes" in low)):
         return "Total Votes Polled"
     return label_raw
 

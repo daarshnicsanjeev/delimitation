@@ -1,0 +1,60 @@
+name: Form 20 Sharded Ollama Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Ollama vision model tag (gemma4:e2b or glm-ocr)"
+        required: false
+        default: "gemma4:e2b"
+        type: choice
+        options:
+          - gemma4:e2b
+          - glm-ocr
+
+jobs:
+  ollama-shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir requests pypdfium2 pdfplumber pillow huggingface_hub pytest
+
+      - name: Install and start Ollama
+        env:
+          OLLAMA_NUM_PARALLEL: "1"
+          OLLAMA_MAX_LOADED_MODELS: "1"
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then
+              echo "Ollama server ready."
+              break
+            fi
+            sleep 1
+          done
+          ollama pull "${{ inputs.model || 'gemma4:e2b' }}"
+
+      - name: Run shard extraction with hard per-PDF timeout
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python states/maharashtra/gh_ollama_runner.py \
+            --shard ${{ matrix.shard }} \
+            --total-shards 20 \
+            --model "${{ inputs.model || 'gemma4:e2b' }}"
