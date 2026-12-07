@@ -39,7 +39,7 @@ HF_REPO_ID = "daarshnicsanjeev/mh-delimitation-checkpoints"
 FORM20_REPO_PREFIX = "maharashtra/form20"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 MAX_RETRIES = 3
-MAX_PDF_SECONDS = 900  # 15-minute hard OS-level timeout per PDF
+MAX_PDF_SECONDS = 9000  # 2.5-hour (2x expected) hard OS-level timeout per PDF
 MAX_SHARD_SECONDS = 5.0 * 3600
 
 VLM_FORM20_PROMPT = (
@@ -85,7 +85,7 @@ def _ollama_extract_page(pil_img: object, model: str) -> dict[str, object]:
         "stream": False,
         "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 4096},
     }
-    resp = requests.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload, timeout=300)
+    resp = requests.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload, timeout=600)
     if resp.status_code != 200:
         raise ScannedPDFError(f"Ollama HTTP {resp.status_code}: {resp.text[:160]}")
     raw_out = str(resp.json().get("response", "")).strip()
