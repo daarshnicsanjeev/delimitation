@@ -333,7 +333,19 @@ class VLMExtractorBackend:
                     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
             from paddleocr import PaddleOCR  # type: ignore[import-not-found]
 
-            self.paddle_ocr = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
+            last_exc: Exception | None = None
+            for kwargs in (
+                {"use_textline_orientation": True, "lang": "en"},
+                {"lang": "en"},
+                {"use_angle_cls": True, "lang": "en"},
+            ):
+                try:
+                    self.paddle_ocr = PaddleOCR(**kwargs)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+            if self.paddle_ocr is None:
+                raise last_exc or RuntimeError("PaddleOCR initialization failed")
             self.backend_name = "PaddleOCR"
             print("Loaded fallback backend: PaddleOCR (CPU)")
             return True
@@ -373,7 +385,13 @@ class VLMExtractorBackend:
         import numpy as np
 
         img_arr = np.array(pil_img)
-        res = self.paddle_ocr.ocr(img_arr, cls=True)
+        if hasattr(self.paddle_ocr, "predict"):
+            res = self.paddle_ocr.predict(img_arr)
+        else:
+            try:
+                res = self.paddle_ocr.ocr(img_arr, cls=True)
+            except TypeError:
+                res = self.paddle_ocr.ocr(img_arr)
         return _paddle_res_to_ocr_words(res)
 
     def extract_page_json(self, pil_img: object) -> dict[str, object]:
@@ -437,11 +455,13 @@ def _paddle_res_to_ocr_words(res: object) -> list[OcrWord]:
     if not res:
         return words
 
-    # PaddleOCR v3 dict-like items: [{"dt_polys": ..., "rec_texts": ...}, ...]
-    if isinstance(res, list) and res and isinstance(res[0], dict):
-        for item in res:
-            texts = item.get("rec_texts") or []
-            polys = item.get("rec_polys") or item.get("dt_polys") or []
+    # PaddleOCR v3 dict-like / OCRResult items: [{"dt_polys": ..., "rec_texts": ...}, ...]
+    res_list = list(res) if not isinstance(res, list) else res
+    if res_list and hasattr(res_list[0], "get"):
+        for item in res_list:
+            payload = item.get("res") if isinstance(item.get("res"), dict) else item
+            texts = payload.get("rec_texts") or []
+            polys = payload.get("rec_polys") or payload.get("dt_polys") or []
             for poly, text in zip(polys, texts):
                 xs = [float(p[0]) for p in poly]
                 ys = [float(p[1]) for p in poly]
@@ -775,7 +795,9 @@ def main() -> None:
             err_data = json.loads(err_local.read_text(encoding="utf-8"))
             stem = err_data.get("stem", "")
             cat = err_data.get("category", "")
-            if not stem or stem in passed_stems or err_data.get("vlm_attempted"):
+            if not stem or stem in passed_stems:
+                continue
+            if err_data.get("vlm_attempted") and err_data.get("vlm_backend") not in (None, "", "none"):
                 continue
             if cat in ("scanned_ocr_needed", "failed"):
                 vlm_queue.append((stem, err_data["url"], cat))
