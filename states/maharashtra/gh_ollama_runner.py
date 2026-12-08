@@ -43,17 +43,14 @@ MAX_PDF_SECONDS = 9000  # 2.5-hour (2x expected) hard OS-level timeout per PDF
 MAX_SHARD_SECONDS = 5.0 * 3600
 
 VLM_FORM20_PROMPT = (
-    "You are reading a scanned Indian Election Form 20 (Final Result Sheet), possibly with mixed "
-    "Marathi/Devanagari and English text. If this page is NOT a Form 20 result table (e.g. a notice, "
-    'cover page, or map), return ONLY {"non_form20": true}. Otherwise extract ONLY valid JSON with no markdown fences:\n'
-    '{"constituency_name": "<AC No-Name or UNKNOWN>", "total_electors": <int or null>, '
-    '"candidates": ["<cand1>", ...], '
-    '"booths": [{"serial_no": "<str>", "polling_station": "<str>", "votes": [<int>, ...], '
-    '"total_valid_votes": <int>, "rejected_votes": <int>, "nota": <int>, "total_votes": <int>, '
-    '"tendered_votes": <int>}], '
-    '"summaries": [{"label": "Total EVM Votes"|"Total Postal Ballot Votes"|"Total Votes Polled", '
-    '"votes": [<int>, ...], "total_valid_votes": <int>, "rejected_votes": <int>, '
-    '"nota": <int>, "total_votes": <int>, "tendered_votes": <int>}]}'
+    "You are reading a scanned Indian Election Form 20 (Final Result Sheet). "
+    "If this page is NOT a Form 20 result table (e.g. notice, cover page, map), reply ONLY: NON_FORM20\n"
+    "Otherwise output ONLY lines in this exact pipe-delimited format (no extra text):\n"
+    "AC: <AC No-Name or UNKNOWN>\n"
+    "ELECTORS: <int or UNKNOWN>\n"
+    "CANDIDATES: <cand1> | <cand2> | ...\n"
+    "ROW: <serial_no> | <polling_station> | <v1> | <v2> | ... | <total_valid> | <rejected> | <nota> | <total> | <tendered>\n"
+    "SUMMARY: <label> | <v1> | <v2> | ... | <total_valid> | <rejected> | <nota> | <total> | <tendered>"
 )
 
 
@@ -72,6 +69,72 @@ def _download_pdf(url: str, dest: Path) -> None:
     raise RuntimeError(f"Download failed after {MAX_RETRIES} retries: {last_err}")
 
 
+def _parse_pipe_or_json_page(raw_out: str, model: str) -> dict[str, object]:
+    text = raw_out.strip()
+    if "NON_FORM20" in text.upper() and "ROW:" not in text.upper():
+        return {"non_form20": True}
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:  # noqa: BLE001
+            pass
+
+    ac_name = "UNKNOWN"
+    total_electors: int | None = None
+    candidates: list[str] = []
+    booths: list[dict[str, object]] = []
+    summaries: list[dict[str, object]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        up = line.upper()
+        if up.startswith("AC:"):
+            ac_name = line.split(":", 1)[1].strip() or "UNKNOWN"
+        elif up.startswith("ELECTORS:"):
+            val = line.split(":", 1)[1].strip()
+            if val.isdigit():
+                total_electors = int(val)
+        elif up.startswith("CANDIDATES:"):
+            candidates = [c.strip() for c in line.split(":", 1)[1].split("|") if c.strip()]
+        elif up.startswith("ROW:"):
+            parts = [p.strip() for p in line.split(":", 1)[1].split("|")]
+            if len(parts) >= 8:
+                booths.append({
+                    "serial_no": parts[0],
+                    "polling_station": parts[1],
+                    "votes": parts[2:-5],
+                    "total_valid_votes": parts[-5],
+                    "rejected_votes": parts[-4],
+                    "nota": parts[-3],
+                    "total_votes": parts[-2],
+                    "tendered_votes": parts[-1],
+                })
+        elif up.startswith("SUMMARY:"):
+            parts = [p.strip() for p in line.split(":", 1)[1].split("|")]
+            if len(parts) >= 7:
+                summaries.append({
+                    "label": parts[0],
+                    "votes": parts[1:-5],
+                    "total_valid_votes": parts[-5],
+                    "rejected_votes": parts[-4],
+                    "nota": parts[-3],
+                    "total_votes": parts[-2],
+                    "tendered_votes": parts[-1],
+                })
+
+    if not booths and not summaries:
+        raise ScannedPDFError(f"Ollama:{model} returned unparseable output: {text[:120]}")
+    return {
+        "constituency_name": ac_name,
+        "total_electors": total_electors,
+        "candidates": candidates,
+        "booths": booths,
+        "summaries": summaries,
+    }
+
+
 def _ollama_extract_page(pil_img: object, model: str) -> dict[str, object]:
     img = pil_img.copy()  # type: ignore[attr-defined]
     if max(img.size) > 1400:
@@ -83,10 +146,9 @@ def _ollama_extract_page(pil_img: object, model: str) -> dict[str, object]:
         "model": model,
         "prompt": VLM_FORM20_PROMPT,
         "images": [b64],
-        "format": "json",
         "think": False,
         "stream": False,
-        "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 8192},
+        "options": {"temperature": 0, "repeat_penalty": 1.05, "num_ctx": 8192, "num_predict": 4096},
     }
     resp = requests.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload, timeout=600)
     if resp.status_code == 400 and "think" in resp.text.lower():
@@ -95,10 +157,7 @@ def _ollama_extract_page(pil_img: object, model: str) -> dict[str, object]:
     if resp.status_code != 200:
         raise ScannedPDFError(f"Ollama HTTP {resp.status_code}: {resp.text[:160]}")
     raw_out = str(resp.json().get("response", "")).strip()
-    m = re.search(r"\{.*\}", raw_out, re.DOTALL)
-    if not m:
-        raise ScannedPDFError(f"Ollama:{model} returned non-JSON")
-    return json.loads(m.group(0))
+    return _parse_pipe_or_json_page(raw_out, model)
 
 
 def _safe_int(val: object, *, field_name: str) -> int:

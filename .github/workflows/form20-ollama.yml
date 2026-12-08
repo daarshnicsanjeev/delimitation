@@ -6,7 +6,7 @@ on:
       model:
         description: "Ollama vision model tag (gemma4:e2b or glm-ocr)"
         required: false
-        default: "gemma4:e2b"
+        default: "glm-ocr"
         type: choice
         options:
           - gemma4:e2b
@@ -48,7 +48,7 @@ jobs:
             fi
             sleep 1
           done
-          ollama pull "${{ inputs.model || 'gemma4:e2b' }}"
+          ollama pull "${{ inputs.model || 'glm-ocr' }}"
 
       - name: Run shard extraction with hard per-PDF timeout
         env:
@@ -57,4 +57,4 @@ jobs:
           python states/maharashtra/gh_ollama_runner.py \
             --shard ${{ matrix.shard }} \
             --total-shards 20 \
-            --model "${{ inputs.model || 'gemma4:e2b' }}"
+            --model "${{ inputs.model || 'glm-ocr' }}"
