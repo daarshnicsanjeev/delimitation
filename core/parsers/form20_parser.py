@@ -228,7 +228,7 @@ def parse_ocr_word_pages(pdf_path: Path, pages_words: list[list[OcrWord]]) -> Fo
 
     constituency_name, total_electors = _extract_metadata(full_text)
 
-    raw_booth_rows: list[tuple[str, str, list[OcrWord]]] = []
+    candidate_booth_rows: list[tuple[str, list[OcrWord]]] = []
     raw_summary_rows: list[tuple[str, list[OcrWord]]] = []
     for rows in page_rows:
         for row in rows:
@@ -245,14 +245,41 @@ def parse_ocr_word_pages(pdf_path: Path, pages_words: list[list[OcrWord]]) -> Fo
             first_tok = row[0].text.strip()
             if re.fullmatch(r"\d+[A-Za-z]?", first_tok):
                 rest_nums = [w for w in row[1:] if _is_ocr_numeric_token(w.text)]
-                if rest_nums and rest_nums[0].text.strip() == first_tok and len(rest_nums) >= 8:
-                    station_tok = rest_nums[0].text.strip()
-                    val_words = rest_nums[1:]
-                else:
-                    station_tok = first_tok
-                    val_words = rest_nums
-                if len(val_words) >= 7:
-                    raw_booth_rows.append((first_tok, station_tok, val_words))
+                if len(rest_nums) >= 7:
+                    candidate_booth_rows.append((first_tok, rest_nums))
+
+    station_xs = [
+        rest_nums[0].x_center
+        for first_tok, rest_nums in candidate_booth_rows
+        if rest_nums[0].text.strip() == first_tok and len(rest_nums) >= 8
+    ]
+    cand1_xs = [
+        rest_nums[1].x_center
+        for first_tok, rest_nums in candidate_booth_rows
+        if rest_nums[0].text.strip() == first_tok and len(rest_nums) >= 8
+    ]
+    station_x = median(station_xs) if station_xs else None
+    cand1_x = median(cand1_xs) if cand1_xs else None
+
+    raw_booth_rows: list[tuple[str, str, list[OcrWord]]] = []
+    for first_tok, rest_nums in candidate_booth_rows:
+        is_station_first = rest_nums[0].text.strip() == first_tok and len(rest_nums) >= 8
+        if (
+            not is_station_first
+            and station_x is not None
+            and cand1_x is not None
+            and len(rest_nums) >= 8
+            and abs(rest_nums[0].x_center - station_x) < abs(rest_nums[0].x_center - cand1_x)
+        ):
+            is_station_first = True
+        if is_station_first:
+            station_tok = rest_nums[0].text.strip()
+            val_words = rest_nums[1:]
+        else:
+            station_tok = first_tok
+            val_words = rest_nums
+        if len(val_words) >= 7:
+            raw_booth_rows.append((first_tok, station_tok, val_words))
 
     if not raw_booth_rows:
         raise ScannedPDFError(
