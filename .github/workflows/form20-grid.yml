@@ -6,7 +6,7 @@ on:
 jobs:
   grid-shard:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -22,13 +22,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Tesseract OCR and Python dependencies
+      - name: Install Python dependencies and rec_latin.u8.onnx
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq tesseract-ocr
           pip install --no-cache-dir \
             requests pypdfium2 pdfplumber pillow numpy opencv-python-headless \
-            pytesseract rapidocr_onnxruntime huggingface_hub pytest
+            onnxruntime rapidocr_onnxruntime huggingface_hub pytest liteparse
+          lit models pull ocria-nano
 
       - name: Run shard extraction with hard per-PDF timeout
         env:

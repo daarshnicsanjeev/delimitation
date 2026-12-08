@@ -1,4 +1,4 @@
-"""Sharded GitHub Actions OpenCV-grid + Tesseract/RapidOCR runner for Maharashtra Form 20 PDFs."""
+"""Sharded GitHub Actions deskew + anchor-grid + rec_latin.u8.onnx runner for Maharashtra Form 20."""
 
 from __future__ import annotations
 
@@ -6,20 +6,18 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 import pypdfium2 as pdfium
-import pytesseract
 import requests
 import urllib3
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
@@ -45,13 +43,61 @@ HF_REPO_ID = "daarshnicsanjeev/mh-delimitation-checkpoints"
 FORM20_REPO_PREFIX = "maharashtra/form20"
 QUEUE_FILE = Path(__file__).resolve().parent / "pending_queue.json"
 MAX_RETRIES = 5
-MAX_PDF_SECONDS = 900  # 15-minute hard OS-level timeout per PDF
-MAX_SHARD_SECONDS = 3.5 * 3600  # Guard inside 240-minute workflow timeout
+MAX_PDF_SECONDS = 300
+MAX_SHARD_SECONDS = 2.5 * 3600
+TOP_HEADER_KWS = ("FORM", "FINAL", "ELECTION", "ASSEMBLY", "PARLIAMENTARY", "RESULT")
 ORIENT_KEYWORDS = ("FORM", "FINAL", "ELECTION", "POLLING", "TOTAL", "ELECTORS", "VALID", "VOTES")
 
 
+def _find_ocria_dir() -> Path:
+    candidates = [
+        Path.home() / ".local" / "share" / "liteparse" / "models" / "ocria-nano",
+        Path.home() / "AppData" / "Local" / "liteparse" / "models" / "ocria-nano",
+        Path.home() / ".cache" / "liteparse" / "models" / "ocria-nano",
+    ]
+    for p in candidates:
+        if (p / "rec_latin.u8.onnx").exists():
+            return p
+    raise FileNotFoundError("rec_latin.u8.onnx not found; run `lit models pull ocria-nano`")
+
+
+class _RecLatinONNX:
+    def __init__(self, model_dir: Path) -> None:
+        self.sess = ort.InferenceSession(str(model_dir / "rec_latin.u8.onnx"))
+        self.cs: list[str] = json.loads((model_dir / "rec_latin.charset.json").read_text(encoding="utf-8"))
+
+    def recognize_batch(self, crops: list[np.ndarray | None], batch_size: int = 64) -> list[str]:
+        out = [""] * len(crops)
+        valid = [(i, c) for i, c in enumerate(crops) if c is not None]
+        if not valid:
+            return out
+        resized: list[tuple[int, np.ndarray]] = []
+        for idx, c in valid:
+            h, w = c.shape[:2]
+            nw = max(48, int(round(w * 48 / h)))
+            resized.append((idx, cv2.resize(c, (nw, 48))))
+        resized.sort(key=lambda x: x[1].shape[1])
+
+        for start in range(0, len(resized), batch_size):
+            chunk = resized[start : start + batch_size]
+            max_w = max(im.shape[1] for _, im in chunk)
+            batch = np.ones((len(chunk), 1, 48, max_w), dtype=np.float32)
+            for b_i, (_, im) in enumerate(chunk):
+                x = ((im.astype(np.float32) / 255.0) - 0.5) / 0.5
+                batch[b_i, 0, :, : im.shape[1]] = x
+            ids, _ = self.sess.run(None, {"x": batch})
+            for b_i, (orig_idx, _) in enumerate(chunk):
+                prev, chars = -1, []
+                for tok_id in ids[b_i]:
+                    ti = int(tok_id)
+                    if ti > 0 and ti != prev and ti - 1 < len(self.cs):
+                        chars.append(self.cs[ti - 1])
+                    prev = ti
+                out[orig_idx] = "".join(chars).strip()
+        return out
+
+
 def _download_pdf(url: str, dest: Path) -> None:
-    """Download a PDF with retry/backoff to survive cdn.s3waas.gov.in throttling."""
     last_err = ""
     for attempt in range(MAX_RETRIES):
         try:
@@ -66,51 +112,119 @@ def _download_pdf(url: str, dest: Path) -> None:
     raise RuntimeError(f"Download failed after {MAX_RETRIES} retries: {last_err}")
 
 
-def _score_orientation(ocr: RapidOCR, pil_img: object) -> tuple[int, float]:
-    res, _ = ocr(np.array(pil_img))
-    if not res:
-        return (0, 0.0)
-    ratios: list[float] = []
-    texts: list[str] = []
-    for box, txt, _ in res:
-        s = str(txt).strip().upper()
-        texts.append(s)
-        if len(s) >= 4:
-            xs = [float(p[0]) for p in box]
-            ys = [float(p[1]) for p in box]
-            w, h = max(xs) - min(xs), max(ys) - min(ys)
-            if h > 0 and w > 0:
-                ratios.append(w / h)
-    joined = " ".join(texts)
-    return (sum(1 for k in ORIENT_KEYWORDS if k in joined), median(ratios) if ratios else 0.0)
-
-
-def _detect_rotation(ocr: RapidOCR, page: object) -> int:
-    """Detect CCW rotation (0, 90, 270, 180) needed to make Form 20 text upright."""
+def _detect_rotation_smart(ocr: RapidOCR, page: object) -> int:
+    """Score 0/90/270/180 by upright horizontal title keywords in the top 35% of the page."""
     small = page.render(scale=1.0).to_pil().convert("RGB")  # type: ignore[attr-defined]
-    kw0, med0 = _score_orientation(ocr, small)
-    if kw0 >= 3 and med0 >= 1.2:
-        return 0
-    best_deg, best_score = 0, (kw0, med0)
-    for deg in (90, 270, 180):
-        score = _score_orientation(ocr, small.rotate(deg, expand=True))
+    best_deg, best_score = 0, (-1, -1, 0.0)
+    for deg in (0, 90, 270, 180):
+        rot = small.rotate(deg, expand=True) if deg else small
+        _w_img, h_img = rot.size
+        res, _ = ocr(np.array(rot))
+        ratios: list[float] = []
+        seen_top, seen_all = set(), set()
+        for box, txt, _ in (res or []):
+            s = str(txt).strip().upper()
+            bxs = [float(p[0]) for p in box]
+            bys = [float(p[1]) for p in box]
+            bw, bh = max(bxs) - min(bxs), max(bys) - min(bys)
+            yc = (min(bys) + max(bys)) / 2.0
+            if len(s) >= 4 and bw > 0 and bh > 0:
+                ratios.append(bw / bh)
+            for k in ORIENT_KEYWORDS:
+                if k in s:
+                    seen_all.add(k)
+            if bw > bh and yc <= h_img * 0.35:
+                for k in TOP_HEADER_KWS:
+                    if k in s:
+                        seen_top.add(k)
+        score = (len(seen_top), len(seen_all), median(ratios) if ratios else 0.0)
         if score > best_score:
             best_score = score
             best_deg = deg
     return best_deg
 
 
-def _cluster_1d(vals: list[int], tol: int = 8) -> list[int]:
-    if not vals:
+def _deskew_rgb(arr: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    scale = min(1.0, 700.0 / max(h, w))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else gray
+    _, bw = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    sh, sw = bw.shape
+    center = (sw / 2.0, sh / 2.0)
+
+    best_ang, best_var = 0.0, -1.0
+    for ang in np.arange(-3.0, 3.01, 0.25):
+        m = cv2.getRotationMatrix2D(center, float(ang), 1.0)
+        rot = cv2.warpAffine(bw, m, (sw, sh), flags=cv2.INTER_NEAREST)
+        v = float(np.var(np.sum(rot, axis=1)))
+        if v > best_var:
+            best_var = v
+            best_ang = float(ang)
+
+    if abs(best_ang) < 0.2:
+        return arr
+    m_full = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), best_ang, 1.0)
+    return cv2.warpAffine(arr, m_full, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
+
+
+def _peaks_from_1d(proj: np.ndarray, thresh: float, min_dist: int = 10) -> list[int]:
+    idx = np.where(proj >= thresh)[0]
+    if idx.size == 0:
         return []
-    vals = sorted(vals)
-    clusters = [[vals[0]]]
-    for v in vals[1:]:
-        if v - clusters[-1][-1] <= tol:
-            clusters[-1].append(v)
+    clusters = [[int(idx[0])]]
+    for x in idx[1:]:
+        xi = int(x)
+        if xi - clusters[-1][-1] <= min_dist:
+            clusters[-1].append(xi)
         else:
-            clusters.append([v])
+            clusters.append([xi])
     return [int(round(sum(c) / len(c))) for c in clusters]
+
+
+def _detect_anchor_bands(arr: np.ndarray) -> tuple[list[int], list[int], np.ndarray]:
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    bw = cv2.adaptiveThreshold(~gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, arr.shape[1] // 20), 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(20, arr.shape[0] // 25)))
+    h_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_kernel)
+    v_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_kernel)
+
+    ys = _peaks_from_1d(np.mean(h_mask > 0, axis=1), thresh=0.18, min_dist=10)
+    y_top = ys[0] if len(ys) >= 2 else 0
+    y_bot = ys[-1] if len(ys) >= 2 else arr.shape[0]
+    xs = _peaks_from_1d(np.mean(v_mask[y_top:y_bot, :] > 0, axis=0), thresh=0.12, min_dist=12)
+    grid_erase = cv2.dilate(cv2.bitwise_or(h_mask, v_mask), np.ones((4, 4), np.uint8))
+    return ys, xs, grid_erase
+
+
+def _align_xs_affine(xs_page: list[int], xs_ref: list[int]) -> list[int]:
+    if len(xs_page) == len(xs_ref):
+        return xs_page
+    if len(xs_page) < 2:
+        return xs_ref
+    ref_span = max(1, xs_ref[-1] - xs_ref[0])
+    best_score, best_mapped = -1, xs_ref
+    for li in range(min(4, len(xs_page))):
+        for ri in range(max(li + 2, len(xs_page) - 4), len(xs_page)):
+            page_span = xs_page[ri] - xs_page[li]
+            if page_span < ref_span * 0.96 or page_span > ref_span * 1.04:
+                continue
+            scale = page_span / ref_span
+            x0 = xs_page[li]
+            mapped, hits = [], 0
+            for xr in xs_ref:
+                target = int(round(x0 + (xr - xs_ref[0]) * scale))
+                near = [p for p in xs_page if abs(p - target) <= 12]
+                if near:
+                    hits += 1
+                    mapped.append(min(near, key=lambda p: abs(p - target)))
+                else:
+                    mapped.append(target)
+            if hits > best_score:
+                best_score = hits
+                best_mapped = mapped
+    return best_mapped
 
 
 def _boxes_to_words(res: object, y_offset: int = 0) -> list[OcrWord]:
@@ -126,7 +240,6 @@ def _boxes_to_words(res: object, y_offset: int = 0) -> list[OcrWord]:
 
 
 def _prep_cell_crop(crop: np.ndarray) -> np.ndarray | None:
-    """Trim residual edge dark lines, pad white, and upscale 2x for crisp digit OCR."""
     if crop.size == 0:
         return None
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop.copy()
@@ -148,59 +261,7 @@ def _prep_cell_crop(crop: np.ndarray) -> np.ndarray | None:
     return cv2.copyMakeBorder(up, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
 
 
-def _tesseract_digits(prep_img: np.ndarray) -> str:
-    txt = pytesseract.image_to_string(
-        prep_img,
-        config="--psm 7 -c tessedit_char_whitelist=0123456789",
-    )
-    return re.sub(r"\D", "", txt or "")
-
-
-def _tesseract_text(prep_img: np.ndarray) -> str:
-    txt = pytesseract.image_to_string(prep_img, config="--psm 7")
-    return " ".join((txt or "").split())
-
-
-def _ocr_cells_tesseract(crops: list[np.ndarray | None], numeric_mask: list[bool]) -> list[str]:
-    if shutil.which("tesseract") is None:
-        return [""] * len(crops)
-
-    def _run(idx: int) -> str:
-        c = crops[idx]
-        if c is None:
-            return ""
-        return _tesseract_digits(c) if numeric_mask[idx] else _tesseract_text(c)
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        return list(pool.map(_run, range(len(crops))))
-
-
-def _detect_grid(arr: np.ndarray) -> tuple[list[int], list[int], np.ndarray] | None:
-    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-    bw = cv2.adaptiveThreshold(~gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
-    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, arr.shape[1] // 15), 1))
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, arr.shape[0] // 15)))
-    h_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_kernel)
-    v_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_kernel)
-
-    h_contours, _ = cv2.findContours(h_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    v_contours, _ = cv2.findContours(v_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    ys = _cluster_1d(
-        [cv2.boundingRect(c)[1] + cv2.boundingRect(c)[3] // 2 for c in h_contours if cv2.boundingRect(c)[2] > arr.shape[1] * 0.25],
-        tol=8,
-    )
-    xs = _cluster_1d(
-        [cv2.boundingRect(c)[0] + cv2.boundingRect(c)[2] // 2 for c in v_contours if cv2.boundingRect(c)[3] > arr.shape[0] * 0.15],
-        tol=8,
-    )
-    if len(xs) < 6 or len(ys) < 4:
-        return None
-    grid_erase = cv2.dilate(cv2.bitwise_or(h_mask, v_mask), np.ones((4, 4), np.uint8))
-    return ys, xs, grid_erase
-
-
 def _classify_header_cols(col_headers: list[str]) -> dict[str, object]:
-    """Identify serial, station, candidate, and trailing summary columns from header strings."""
     serial_col: int | None = None
     station_col: int | None = None
     tv_col: int | None = None
@@ -231,19 +292,20 @@ def _classify_header_cols(col_headers: list[str]) -> dict[str, object]:
     if tv_col is None:
         return {}
 
-    start_cand = 0
-    if station_col is not None:
-        start_cand = station_col + 1
-    elif serial_col is not None:
-        start_cand = serial_col + 1
-    else:
-        start_cand = 2
-
+    start_cand = (station_col + 1) if station_col is not None else ((serial_col + 1) if serial_col is not None else 2)
     cand_cols = [c for c in range(start_cand, tv_col)]
     if not cand_cols:
         return {}
 
+    if len(col_headers) >= tv_col + 5:
+        rej_col, nota_col, tot_col, tend_col = tv_col + 1, tv_col + 2, tv_col + 3, tv_col + 4
+
     cand_names = [col_headers[c].strip() or f"Candidate_{i + 1}" for i, c in enumerate(cand_cols)]
+    if cand_cols[0] == 2 and len(col_headers) > 2 and not col_headers[2].strip():
+        station_col = 2
+        cand_cols = cand_cols[1:]
+        cand_names = cand_names[1:]
+
     return {
         "serial_col": serial_col if serial_col is not None else 0,
         "station_col": station_col if station_col is not None else min(1, start_cand - 1),
@@ -257,34 +319,36 @@ def _classify_header_cols(col_headers: list[str]) -> dict[str, object]:
     }
 
 
-def _extract_pdf_via_grid(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency | None:
-    """Attempt direct OpenCV 2D grid extraction; return None to fall back if borderless."""
+def _ci(rv: list[str], col: int | None) -> int:
+    if col is None or col >= len(rv):
+        return 0
+    d = re.sub(r"\D", "", rv[col])
+    return int(d) if d else 0
+
+
+def _extract_pdf_via_anchor_grid(pdf_path: Path, ocr: RapidOCR, rec: _RecLatinONNX) -> Form20Constituency | None:
     doc = pdfium.PdfDocument(str(pdf_path))
     if len(doc) == 0:
         raise ScannedPDFError(f"{pdf_path.name} has 0 pages")
 
-    rot_deg = _detect_rotation(ocr, doc[0])
+    rot_deg = _detect_rotation_smart(ocr, doc[0])
     constituency_name = "UNKNOWN"
     total_electors: int | None = None
     col_spec: dict[str, object] = {}
+    xs_ref: list[int] = []
     booths: list[BoothVoteRow] = []
     summaries: dict[str, SummaryVoteRow] = {}
-    has_tess = shutil.which("tesseract") is not None
 
     for page_idx, page in enumerate(doc):
         pil_img = page.render(scale=3.0).to_pil().convert("RGB")
         if rot_deg:
             pil_img = pil_img.rotate(rot_deg, expand=True)
-        arr = np.array(pil_img)
-        grid = _detect_grid(arr)
-        if grid is None:
+        arr = _deskew_rgb(np.array(pil_img))
+        ys, xs_raw, grid_erase = _detect_anchor_bands(arr)
+        if len(xs_raw) < 6 or len(ys) < 4:
             if page_idx == 0:
                 return None
             continue
-
-        ys, xs, grid_erase = grid
-        clean = arr.copy()
-        clean[grid_erase > 0] = 255
 
         row_heights = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
         med_rh = median(row_heights) if row_heights else 30
@@ -293,115 +357,109 @@ def _extract_pdf_via_grid(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency |
             if rh > med_rh * 1.6 and r < 4:
                 first_data_r = r + 1
 
-        # Header + top metadata via RapidOCR det+rec (at least top 35% of page on page 0 so title is never clipped)
-        header_bottom = max(ys[first_data_r] + 3 if first_data_r > 0 else ys[0] + 3, int(arr.shape[0] * 0.35) if page_idx == 0 else 0)
-        if header_bottom > 20:
+        if page_idx == 0:
+            xs_ref = xs_raw
+            xs = xs_raw
+            header_bottom = max(ys[first_data_r] + 3 if first_data_r > 0 else ys[0] + 3, int(arr.shape[0] * 0.35))
             hdr_res, _ = ocr(arr[:header_bottom, :])
             hdr_words = _boxes_to_words(hdr_res)
             joined_top = " ".join(w.text for w in hdr_words)
-            if page_idx == 0:
-                m_ac = re.search(r"(\d+\s*-\s*[A-Za-z][A-Za-z\s().-]+)", joined_top)
-                if m_ac:
-                    constituency_name = m_ac.group(1).strip()
-                m_el = re.search(r"electors[^0-9]{0,40}(\d{4,7})", joined_top, re.IGNORECASE)
-                if m_el:
-                    total_electors = int(m_el.group(1))
-
-            if not col_spec and first_data_r > 0:
-                hdr_row_top = ys[first_data_r - 1]
-                col_tokens: list[list[str]] = [[] for _ in range(len(xs) - 1)]
-                for w in sorted(hdr_words, key=lambda x: (x.y_center, x.left)):
-                    if w.y_center < hdr_row_top - 5 or w.y_center > ys[first_data_r] + 5:
-                        continue
-                    xc = w.left + w.width / 2.0
-                    for c in range(len(xs) - 1):
-                        if xs[c] - 4 <= xc <= xs[c + 1] + 4:
-                            col_tokens[c].append(w.text)
-                            break
-                col_headers = [" ".join(t) for t in col_tokens]
-                col_spec = _classify_header_cols(col_headers)
-
-        if not col_spec:
-            if page_idx == 0:
+            m_ac = re.search(r"(\d+\s*-\s*[A-Za-z][A-Za-z\s().-]+)", joined_top)
+            if m_ac:
+                constituency_name = m_ac.group(1).strip()
+            m_el = re.search(r"electors[^0-9]{0,40}(\d{4,7})", joined_top, re.IGNORECASE)
+            if m_el:
+                total_electors = int(m_el.group(1))
+            hdr_row_top = ys[first_data_r - 1] if first_data_r > 0 else ys[0]
+            col_tokens: list[list[str]] = [[] for _ in range(len(xs) - 1)]
+            for w in sorted(hdr_words, key=lambda x: (x.y_center, x.left)):
+                if w.y_center < hdr_row_top - 5 or w.y_center > ys[first_data_r] + 5:
+                    continue
+                xc = w.left + w.width / 2.0
+                for c in range(len(xs) - 1):
+                    if xs[c] - 4 <= xc <= xs[c + 1] + 4:
+                        col_tokens[c].append(w.text)
+                        break
+            col_spec = _classify_header_cols([" ".join(t) for t in col_tokens])
+            if not col_spec:
                 return None
-            continue
+        else:
+            xs = _align_xs_affine(xs_raw, xs_ref)
 
+        clean = arr.copy()
+        clean[grid_erase > 0] = 255
         ncols = len(xs) - 1
         data_rows = list(range(first_data_r, len(ys) - 1))
-        crops: list[np.ndarray | None] = []
-        numeric_mask: list[bool] = []
-        station_col = int(col_spec["station_col"])  # type: ignore[arg-type]
-        for r in data_rows:
-            for c in range(ncols):
-                crop = clean[ys[r] + 2 : ys[r + 1] - 2, xs[c] + 2 : xs[c + 1] - 2]
-                crops.append(_prep_cell_crop(crop))
-                numeric_mask.append(c != station_col)
-
-        if has_tess:
-            texts = _ocr_cells_tesseract(crops, numeric_mask)
-        else:
-            valid_idx = [i for i, c in enumerate(crops) if c is not None]
-            texts = [""] * len(crops)
-            if valid_idx:
-                rec_out, _ = ocr.text_rec([cv2.cvtColor(crops[i], cv2.COLOR_GRAY2RGB) for i in valid_idx])
-                for i, (txt, _sc) in zip(valid_idx, rec_out):
-                    texts[i] = str(txt).strip()
+        crops = [
+            _prep_cell_crop(clean[max(0, ys[r] + 2) : max(0, ys[r + 1] - 2), max(0, xs[c] + 2) : max(0, xs[c + 1] - 2)])
+            for r in data_rows
+            for c in range(ncols)
+        ]
+        texts = rec.recognize_batch(crops)
 
         cand_cols: list[int] = col_spec["cand_cols"]  # type: ignore[assignment]
         cand_names: list[str] = col_spec["cand_names"]  # type: ignore[assignment]
         serial_col = int(col_spec["serial_col"])  # type: ignore[arg-type]
+        station_col = int(col_spec["station_col"])  # type: ignore[arg-type]
         tv_col = int(col_spec["tv_col"])  # type: ignore[arg-type]
-        rej_col = col_spec["rej_col"]
-        nota_col = col_spec["nota_col"]
-        tot_col = col_spec["tot_col"]
-        tend_col = col_spec["tend_col"]
+        rej_col = int(col_spec["rej_col"]) if col_spec["rej_col"] is not None else None
+        nota_col = int(col_spec["nota_col"]) if col_spec["nota_col"] is not None else None
+        tot_col = int(col_spec["tot_col"]) if col_spec["tot_col"] is not None else None
+        tend_col = int(col_spec["tend_col"]) if col_spec["tend_col"] is not None else None
 
-        def _cell_int(row_vals: list[str], col: int | None) -> int:
-            if col is None or col >= len(row_vals):
-                return 0
-            digits = re.sub(r"\D", "", row_vals[col])
-            return int(digits) if digits else 0
-
-        for r_i, _r in enumerate(data_rows):
-            row_vals = texts[r_i * ncols : (r_i + 1) * ncols]
-            if not any(row_vals):
-                continue
-            lead_txt = " ".join(row_vals[: min(3, ncols)]).strip()
-            norm_sum = _normalize_summary_label(lead_txt) if any(k in lead_txt.lower() for k in ("total", "evm", "postal", "polling")) else ""
-            c_votes = [_cell_int(row_vals, c) for c in cand_cols]
-            tv = _cell_int(row_vals, tv_col)
-            rej = _cell_int(row_vals, int(rej_col) if rej_col is not None else None)
-            nota = _cell_int(row_vals, int(nota_col) if nota_col is not None else None)
-            tot = _cell_int(row_vals, int(tot_col) if tot_col is not None else None)
-            tend = _cell_int(row_vals, int(tend_col) if tend_col is not None else None)
-
-            if norm_sum:
-                summaries[norm_sum] = SummaryVoteRow(
-                    label=norm_sum,
-                    candidate_votes=dict(zip(cand_names, c_votes)),
-                    total_valid_votes=tv,
-                    rejected_votes=rej,
-                    nota=nota,
-                    total_votes=tot,
-                    tendered_votes=tend,
-                )
-            else:
-                sr = row_vals[serial_col] if serial_col < len(row_vals) else ""
-                ps = row_vals[station_col] if station_col < len(row_vals) else sr
-                if not sr and tv == 0 and sum(c_votes) == 0:
+        best_shift, best_hits = 0, -1
+        for sh in (0, -1, 1):
+            hits = 0
+            for r_i in range(len(data_rows)):
+                rv = texts[r_i * ncols : (r_i + 1) * ncols]
+                c_idx = [c + sh for c in cand_cols]
+                t_idx = tv_col + sh
+                if min(c_idx) < 0 or t_idx >= ncols or t_idx < 0:
                     continue
-                booths.append(
-                    BoothVoteRow(
-                        serial_no=sr or str(len(booths) + 1),
-                        polling_station=ps or sr or str(len(booths) + 1),
-                        candidate_votes=dict(zip(cand_names, c_votes)),
-                        total_valid_votes=tv,
-                        rejected_votes=rej,
-                        nota=nota,
-                        total_votes=tot,
-                        tendered_votes=tend,
-                    )
-                )
+                tv_v = _ci(rv, t_idx)
+                if tv_v > 0 and sum(_ci(rv, c) for c in c_idx) == tv_v:
+                    hits += 1
+            if hits > best_hits:
+                best_hits = hits
+                best_shift = sh
+
+        for r_i, r in enumerate(data_rows):
+            rv = texts[r_i * ncols : (r_i + 1) * ncols]
+            if not any(rv):
+                continue
+            sh = best_shift
+            s_c = serial_col + sh if 0 <= serial_col + sh < ncols else serial_col
+            p_c = station_col + sh if 0 <= station_col + sh < ncols else station_col
+            c_cs = [c + sh for c in cand_cols if 0 <= c + sh < ncols]
+            t_c = tv_col + sh if 0 <= tv_col + sh < ncols else tv_col
+            rj_c = rej_col + sh if rej_col is not None and 0 <= rej_col + sh < ncols else rej_col
+            nt_c = nota_col + sh if nota_col is not None and 0 <= nota_col + sh < ncols else nota_col
+            tt_c = tot_col + sh if tot_col is not None and 0 <= tot_col + sh < ncols else tot_col
+            td_c = tend_col + sh if tend_col is not None and 0 <= tend_col + sh < ncols else tend_col
+
+            lead = " ".join(rv[: max(1, c_cs[0])]).strip()
+            if page_idx == len(doc) - 1 and not any(k in lead.lower() for k in ("total", "evm", "postal", "polling")):
+                sr_chk = re.sub(r"\D", "", rv[s_c]) if s_c < len(rv) else ""
+                if not sr_chk or _ci(rv, t_c) > 5000:
+                    strip_crop = _prep_cell_crop(clean[max(0, ys[r] + 2) : max(0, ys[r + 1] - 2), max(0, xs[0] + 2) : max(0, xs[c_cs[0]] - 2)])
+                    if strip_crop is not None:
+                        lead = rec.recognize_batch([strip_crop])[0]
+
+            norm_sum = _normalize_summary_label(lead) if any(k in lead.lower() for k in ("total", "evm", "postal", "polling")) else ""
+            cv = [_ci(rv, c) for c in c_cs]
+            tv = _ci(rv, t_c)
+            rej = _ci(rv, rj_c)
+            nota = _ci(rv, nt_c)
+            tot = _ci(rv, tt_c)
+            tend = _ci(rv, td_c)
+            if norm_sum:
+                summaries[norm_sum] = SummaryVoteRow(norm_sum, dict(zip(cand_names, cv)), tv, rej, nota, tot, tend)
+            else:
+                sr = re.sub(r"\D", "", rv[s_c]) if s_c < len(rv) else ""
+                ps = re.sub(r"[^0-9A-Za-z]", "", rv[p_c]) if p_c < len(rv) else sr
+                if not sr and tv == 0 and sum(cv) == 0:
+                    continue
+                booths.append(BoothVoteRow(sr or str(len(booths) + 1), ps or sr or str(len(booths) + 1), dict(zip(cand_names, cv)), tv, rej, nota, tot, tend))
 
     if not booths:
         return None
@@ -410,13 +468,13 @@ def _extract_pdf_via_grid(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency |
 
 def _extract_pdf_fallback(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency:
     doc = pdfium.PdfDocument(str(pdf_path))
-    rot_deg = _detect_rotation(ocr, doc[0])
+    rot_deg = _detect_rotation_smart(ocr, doc[0])
     pages_words: list[list[OcrWord]] = []
     for page in doc:
         pil_img = page.render(scale=2.0).to_pil().convert("RGB")
         if rot_deg:
             pil_img = pil_img.rotate(rot_deg, expand=True)
-        res, _ = ocr(np.array(pil_img))
+        res, _ = ocr(np.array(_deskew_rgb(np.array(pil_img))))
         pages_words.append(_boxes_to_words(res))
     full_text = " ".join(w.text for pw in pages_words[:2] for w in pw).upper()
     if not any(k in full_text for k in ("FORM 20", "FORM-20", "FINAL RESULT", "POLLING", "ELECTORS", "VALID VOTES")):
@@ -429,8 +487,9 @@ def _process_single_pdf(stem: str, url: str, stage_dir: Path, work_dir: Path) ->
     _download_pdf(url, pdf_path)
 
     ocr = RapidOCR()
-    parsed = _extract_pdf_via_grid(pdf_path, ocr)
-    mode = "opencv_grid"
+    rec = _RecLatinONNX(_find_ocria_dir())
+    parsed = _extract_pdf_via_anchor_grid(pdf_path, ocr, rec)
+    mode = "anchor_rec_latin"
     if parsed is None:
         mode = "rapidocr_fallback"
         parsed = _extract_pdf_fallback(pdf_path, ocr)
@@ -456,7 +515,7 @@ def _run_worker(stem: str, url: str, prev_cat: str, stage_dir: Path) -> None:
                         "stem": stem,
                         "url": url,
                         "category": "non_form20",
-                        "ocr_backend": "OpenCV+Tesseract+RapidOCR",
+                        "ocr_backend": "AnchorGrid+rec_latin.u8",
                         "error": str(exc),
                         "timestamp_utc": utc_now,
                     },
@@ -473,7 +532,7 @@ def _run_worker(stem: str, url: str, prev_cat: str, stage_dir: Path) -> None:
                         "stem": stem,
                         "url": url,
                         "category": prev_cat,
-                        "ocr_backend": "OpenCV+Tesseract+RapidOCR",
+                        "ocr_backend": "AnchorGrid+rec_latin.u8",
                         "error": f"{type(exc).__name__}: {exc}",
                         "timestamp_utc": utc_now,
                     },
@@ -507,7 +566,7 @@ def _commit_staged_results(api: HfApi, stage_dir: Path, shard: int) -> None:
                 repo_id=HF_REPO_ID,
                 repo_type="dataset",
                 operations=ops,
-                commit_message=f"GH GridOCR shard {shard} batch ({len(passed_stems)} PASS, {len(list(stage_dir.glob('*_error.json')))} err)",
+                commit_message=f"GH AnchorGrid shard {shard} batch ({len(passed_stems)} PASS, {len(list(stage_dir.glob('*_error.json')))} err)",
             )
             print(f"Shard {shard}: committed {len(ops)} ops ({len(passed_stems)} PASS) in 1 HF commit.")
             return
@@ -521,7 +580,7 @@ def _commit_staged_results(api: HfApi, stage_dir: Path, shard: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sharded GitHub Actions OpenCV-grid + Tesseract/RapidOCR runner.")
+    parser = argparse.ArgumentParser(description="Sharded GitHub Actions deskew + anchor-grid + rec_latin.u8 runner.")
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--total-shards", type=int, default=20)
     parser.add_argument("--limit", type=int, default=0)
@@ -545,7 +604,7 @@ def main() -> None:
     shard_items = [item for i, item in enumerate(queue) if i % args.total_shards == args.shard]
     if args.limit > 0:
         shard_items = shard_items[: args.limit]
-    print(f"Shard {args.shard}/{args.total_shards}: {len(shard_items)} items (global queue={len(queue)}, passed={len(passed)}, backend=GridOCR)")
+    print(f"Shard {args.shard}/{args.total_shards}: {len(shard_items)} items (global queue={len(queue)}, passed={len(passed)}, backend=AnchorGrid+rec_latin.u8)")
 
     if args.dry_run:
         return
@@ -554,7 +613,7 @@ def main() -> None:
         stage_dir = Path(stage_tmp)
         for idx, (stem, url, prev_cat) in enumerate(shard_items, start=1):
             if time.monotonic() - start_time >= MAX_SHARD_SECONDS:
-                print("Reached 3.5h shard runtime guard; exiting cleanly.")
+                print("Reached 2.5h shard runtime guard; exiting cleanly.")
                 break
             print(f"[{idx}/{len(shard_items)}] Processing {stem}...")
             try:
