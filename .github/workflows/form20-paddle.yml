@@ -1,0 +1,39 @@
+name: Form 20 Sharded PP-OCRv4 Recovery
+
+on:
+  workflow_dispatch:
+
+jobs:
+  paddle-shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          pip install --no-cache-dir \
+            requests pypdfium2 pdfplumber pillow numpy huggingface_hub pytest \
+            paddlepaddle paddleocr
+
+      - name: Run shard extraction with hard per-PDF timeout
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          FLAGS_enable_pir_api: "0"
+          FLAGS_enable_pir_in_executor: "0"
+        run: |
+          python states/maharashtra/gh_paddle_runner.py \
+            --shard ${{ matrix.shard }} \
+            --total-shards 20
