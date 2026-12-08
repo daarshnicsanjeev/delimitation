@@ -43,6 +43,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 HF_REPO_ID = "daarshnicsanjeev/mh-delimitation-checkpoints"
 FORM20_REPO_PREFIX = "maharashtra/form20"
+QUEUE_FILE = Path(__file__).resolve().parent / "pending_queue.json"
 MAX_RETRIES = 5
 MAX_PDF_SECONDS = 900  # 15-minute hard OS-level timeout per PDF
 MAX_SHARD_SECONDS = 3.5 * 3600  # Guard inside 240-minute workflow timeout
@@ -131,7 +132,6 @@ def _prep_cell_crop(crop: np.ndarray) -> np.ndarray | None:
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop.copy()
     if int(np.min(gray)) > 210:
         return None
-    # Zero out edge rows/cols that are mostly dark residual grid lines
     for k in range(min(4, gray.shape[0] // 4)):
         if float(np.mean(gray[k, :])) < 165.0:
             gray[k, :] = 255
@@ -162,8 +162,7 @@ def _tesseract_text(prep_img: np.ndarray) -> str:
 
 
 def _ocr_cells_tesseract(crops: list[np.ndarray | None], numeric_mask: list[bool]) -> list[str]:
-    has_tess = shutil.which("tesseract") is not None
-    if not has_tess:
+    if shutil.which("tesseract") is None:
         return [""] * len(crops)
 
     def _run(idx: int) -> str:
@@ -196,7 +195,7 @@ def _detect_grid(arr: np.ndarray) -> tuple[list[int], list[int], np.ndarray] | N
     )
     if len(xs) < 6 or len(ys) < 4:
         return None
-    grid_erase = cv2.dilate(cv2.bitwise_or(h_mask, v_mask), np.ones((3, 3), np.uint8))
+    grid_erase = cv2.dilate(cv2.bitwise_or(h_mask, v_mask), np.ones((4, 4), np.uint8))
     return ys, xs, grid_erase
 
 
@@ -294,15 +293,13 @@ def _extract_pdf_via_grid(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency |
             if rh > med_rh * 1.6 and r < 4:
                 first_data_r = r + 1
 
-        # Header + top metadata via RapidOCR det+rec
-        header_bottom = ys[first_data_r] + 3 if first_data_r > 0 else ys[0] + 3
+        # Header + top metadata via RapidOCR det+rec (at least top 35% of page on page 0 so title is never clipped)
+        header_bottom = max(ys[first_data_r] + 3 if first_data_r > 0 else ys[0] + 3, int(arr.shape[0] * 0.35) if page_idx == 0 else 0)
         if header_bottom > 20:
             hdr_res, _ = ocr(arr[:header_bottom, :])
             hdr_words = _boxes_to_words(hdr_res)
             joined_top = " ".join(w.text for w in hdr_words)
             if page_idx == 0:
-                if not any(k in joined_top.upper() for k in ("FORM", "FINAL", "ELECTION", "RESULT", "POLLING")):
-                    raise NonForm20PDFError(f"{pdf_path.name} missing Form 20 markers on page 1")
                 m_ac = re.search(r"(\d+\s*-\s*[A-Za-z][A-Za-z\s().-]+)", joined_top)
                 if m_ac:
                     constituency_name = m_ac.group(1).strip()
@@ -314,7 +311,7 @@ def _extract_pdf_via_grid(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency |
                 hdr_row_top = ys[first_data_r - 1]
                 col_tokens: list[list[str]] = [[] for _ in range(len(xs) - 1)]
                 for w in sorted(hdr_words, key=lambda x: (x.y_center, x.left)):
-                    if w.y_center < hdr_row_top - 5:
+                    if w.y_center < hdr_row_top - 5 or w.y_center > ys[first_data_r] + 5:
                         continue
                     xc = w.left + w.width / 2.0
                     for c in range(len(xs) - 1):
@@ -421,11 +418,14 @@ def _extract_pdf_fallback(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency:
             pil_img = pil_img.rotate(rot_deg, expand=True)
         res, _ = ocr(np.array(pil_img))
         pages_words.append(_boxes_to_words(res))
+    full_text = " ".join(w.text for pw in pages_words[:2] for w in pw).upper()
+    if not any(k in full_text for k in ("FORM 20", "FORM-20", "FINAL RESULT", "POLLING", "ELECTORS", "VALID VOTES")):
+        raise NonForm20PDFError(f"{pdf_path.name} missing Form 20 markers on first 2 pages")
     return parse_ocr_word_pages(pdf_path, pages_words)
 
 
-def _process_single_pdf(stem: str, url: str, out_dir: Path) -> dict[str, object]:
-    pdf_path = out_dir / f"{stem}.pdf"
+def _process_single_pdf(stem: str, url: str, stage_dir: Path, work_dir: Path) -> dict[str, object]:
+    pdf_path = work_dir / f"{stem}.pdf"
     _download_pdf(url, pdf_path)
 
     ocr = RapidOCR()
@@ -436,32 +436,20 @@ def _process_single_pdf(stem: str, url: str, out_dir: Path) -> dict[str, object]
         parsed = _extract_pdf_fallback(pdf_path, ocr)
 
     validate_form20_checksums(parsed)
-    csv_path, json_path = export_form20_outputs(parsed, out_dir, stem=stem)
+    csv_path, json_path = export_form20_outputs(parsed, stage_dir, stem=stem)
     return {"status": "pass", "csv": str(csv_path), "json": str(json_path), "booths": len(parsed.booths), "mode": mode}
 
 
-def _run_worker(stem: str, url: str, prev_cat: str) -> None:
-    api = HfApi(token=os.getenv("HF_TOKEN") or None)
+def _run_worker(stem: str, url: str, prev_cat: str, stage_dir: Path) -> None:
     utc_now = datetime.now(timezone.utc).isoformat()
-    prefix = f"{FORM20_REPO_PREFIX}/"
+    stage_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"f20_g_{stem}_") as tmp:
-        out_dir = Path(tmp)
+        work_dir = Path(tmp)
         try:
-            res = _process_single_pdf(stem, url, out_dir)
-            ops = [
-                CommitOperationAdd(path_in_repo=f"{prefix}{stem}_booths.csv", path_or_fileobj=str(res["csv"])),
-                CommitOperationAdd(path_in_repo=f"{prefix}{stem}_summary.json", path_or_fileobj=str(res["json"])),
-                CommitOperationDelete(path_in_repo=f"{prefix}{stem}_error.json"),
-            ]
-            api.create_commit(
-                repo_id=HF_REPO_ID,
-                repo_type="dataset",
-                operations=ops,
-                commit_message=f"GH GridOCR PASS {stem} ({res['mode']})",
-            )
+            res = _process_single_pdf(stem, url, stage_dir, work_dir)
             print(f"PASS {stem} ({res['booths']} booths, {res['mode']})")
         except NonForm20PDFError as exc:
-            err_path = out_dir / f"{stem}_error.json"
+            err_path = stage_dir / f"{stem}_error.json"
             err_path.write_text(
                 json.dumps(
                     {
@@ -476,15 +464,9 @@ def _run_worker(stem: str, url: str, prev_cat: str) -> None:
                 ),
                 encoding="utf-8",
             )
-            api.create_commit(
-                repo_id=HF_REPO_ID,
-                repo_type="dataset",
-                operations=[CommitOperationAdd(path_in_repo=f"{prefix}{err_path.name}", path_or_fileobj=str(err_path))],
-                commit_message=f"GH GridOCR non_form20 {stem}",
-            )
             print(f"NON_FORM20 {stem}: {exc}")
         except Exception as exc:  # noqa: BLE001
-            err_path = out_dir / f"{stem}_error.json"
+            err_path = stage_dir / f"{stem}_error.json"
             err_path.write_text(
                 json.dumps(
                     {
@@ -499,13 +481,43 @@ def _run_worker(stem: str, url: str, prev_cat: str) -> None:
                 ),
                 encoding="utf-8",
             )
+            print(f"FAIL {stem}: {type(exc).__name__}: {exc}")
+
+
+def _commit_staged_results(api: HfApi, stage_dir: Path, shard: int) -> None:
+    prefix = f"{FORM20_REPO_PREFIX}/"
+    ops: list[object] = []
+    passed_stems: list[str] = []
+    for p in sorted(stage_dir.glob("*_booths.csv")):
+        stem = p.name[: -len("_booths.csv")]
+        passed_stems.append(stem)
+        ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{p.name}", path_or_fileobj=str(p)))
+        summary_p = stage_dir / f"{stem}_summary.json"
+        if summary_p.exists():
+            ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{summary_p.name}", path_or_fileobj=str(summary_p)))
+        ops.append(CommitOperationDelete(path_in_repo=f"{prefix}{stem}_error.json"))
+    for err_p in sorted(stage_dir.glob("*_error.json")):
+        ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{err_p.name}", path_or_fileobj=str(err_p)))
+    if not ops:
+        print(f"Shard {shard}: 0 staged operations to commit.")
+        return
+    for attempt in range(8):
+        try:
             api.create_commit(
                 repo_id=HF_REPO_ID,
                 repo_type="dataset",
-                operations=[CommitOperationAdd(path_in_repo=f"{prefix}{err_path.name}", path_or_fileobj=str(err_path))],
-                commit_message=f"GH GridOCR error {stem}",
+                operations=ops,
+                commit_message=f"GH GridOCR shard {shard} batch ({len(passed_stems)} PASS, {len(list(stage_dir.glob('*_error.json')))} err)",
             )
-            print(f"FAIL {stem}: {type(exc).__name__}: {exc}")
+            print(f"Shard {shard}: committed {len(ops)} ops ({len(passed_stems)} PASS) in 1 HF commit.")
+            return
+        except Exception as exc:  # noqa: BLE001
+            if "429" in str(exc) and attempt < 7:
+                wait_s = 600 if attempt >= 2 else 60 * (attempt + 1)
+                print(f"Shard {shard}: HF 429 rate limit; retrying commit in {wait_s}s...")
+                time.sleep(wait_s)
+            else:
+                raise
 
 
 def main() -> None:
@@ -514,11 +526,12 @@ def main() -> None:
     parser.add_argument("--total-shards", type=int, default=20)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--stage-dir", type=str, default="")
     parser.add_argument("--worker-pdf", nargs=3, metavar=("STEM", "URL", "PREV_CAT"))
     args = parser.parse_args()
 
     if args.worker_pdf:
-        _run_worker(args.worker_pdf[0], args.worker_pdf[1], args.worker_pdf[2])
+        _run_worker(args.worker_pdf[0], args.worker_pdf[1], args.worker_pdf[2], Path(args.stage_dir))
         return
 
     start_time = time.monotonic()
@@ -526,17 +539,9 @@ def main() -> None:
     repo_files = api.list_repo_files(repo_id=HF_REPO_ID, repo_type="dataset")
     prefix = f"{FORM20_REPO_PREFIX}/"
     passed = {f[len(prefix) : -len("_booths.csv")] for f in repo_files if f.startswith(prefix) and f.endswith("_booths.csv")}
-    snap_dir = Path(api.snapshot_download(repo_id=HF_REPO_ID, repo_type="dataset", allow_patterns=[f"{prefix}*_error.json"]))
 
-    queue: list[tuple[str, str, str]] = []
-    for err_local in sorted((snap_dir / FORM20_REPO_PREFIX).glob("*_error.json")):
-        d = json.loads(err_local.read_text(encoding="utf-8"))
-        stem, url, cat = d.get("stem", ""), d.get("url", ""), d.get("category", "")
-        if not stem or stem in passed or cat not in ("scanned_ocr_needed", "failed"):
-            continue
-        if any(k in url for k in ("/uploads/2024/11/", "/uploads/2024/12/", "/uploads/2025/01/", "Form20", "form20")):
-            queue.append((stem, url, cat))
-
+    raw_queue = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+    queue = [(d["stem"], d["url"], d.get("category", "scanned_ocr_needed")) for d in raw_queue if d.get("stem") not in passed]
     shard_items = [item for i, item in enumerate(queue) if i % args.total_shards == args.shard]
     if args.limit > 0:
         shard_items = shard_items[: args.limit]
@@ -545,19 +550,31 @@ def main() -> None:
     if args.dry_run:
         return
 
-    for idx, (stem, url, prev_cat) in enumerate(shard_items, start=1):
-        if time.monotonic() - start_time >= MAX_SHARD_SECONDS:
-            print("Reached 3.5h shard runtime guard; exiting cleanly.")
-            break
-        print(f"[{idx}/{len(shard_items)}] Processing {stem}...")
-        try:
-            subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), "--worker-pdf", stem, url, prev_cat],
-                timeout=MAX_PDF_SECONDS,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            print(f"TIMEOUT {stem} after {MAX_PDF_SECONDS}s (killed cleanly)")
+    with tempfile.TemporaryDirectory(prefix=f"f20_gshard_{args.shard}_") as stage_tmp:
+        stage_dir = Path(stage_tmp)
+        for idx, (stem, url, prev_cat) in enumerate(shard_items, start=1):
+            if time.monotonic() - start_time >= MAX_SHARD_SECONDS:
+                print("Reached 3.5h shard runtime guard; exiting cleanly.")
+                break
+            print(f"[{idx}/{len(shard_items)}] Processing {stem}...")
+            try:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "--stage-dir",
+                        str(stage_dir),
+                        "--worker-pdf",
+                        stem,
+                        url,
+                        prev_cat,
+                    ],
+                    timeout=MAX_PDF_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"TIMEOUT {stem} after {MAX_PDF_SECONDS}s (killed cleanly)")
+        _commit_staged_results(api, stage_dir, args.shard)
 
 
 if __name__ == "__main__":
