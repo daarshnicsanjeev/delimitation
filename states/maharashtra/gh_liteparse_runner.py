@@ -261,7 +261,7 @@ def _process_single_pdf(stem: str, url: str, work_dir: Path, stage_dir: Path) ->
     pdf_path = work_dir / f"{stem}.pdf"
     _download_pdf(url, pdf_path)
 
-    parser = LiteParse(ocr_backend="ocria-nano")
+    parser = LiteParse(ocr_backend="ocria-nano", output_format="markdown")
     rot_deg = _detect_rotation(parser, pdf_path, work_dir)
     target_pdf = pdf_path
     if rot_deg != 0:
