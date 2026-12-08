@@ -154,7 +154,14 @@ def _deskew_rgb(arr: np.ndarray) -> np.ndarray:
     center = (sw / 2.0, sh / 2.0)
 
     best_ang, best_var = 0.0, -1.0
-    for ang in np.arange(-3.0, 3.01, 0.25):
+    for ang in np.arange(-6.0, 6.01, 0.5):
+        m = cv2.getRotationMatrix2D(center, float(ang), 1.0)
+        rot = cv2.warpAffine(bw, m, (sw, sh), flags=cv2.INTER_NEAREST)
+        v = float(np.var(np.sum(rot, axis=1)))
+        if v > best_var:
+            best_var = v
+            best_ang = float(ang)
+    for ang in np.arange(best_ang - 0.5, best_ang + 0.51, 0.2):
         m = cv2.getRotationMatrix2D(center, float(ang), 1.0)
         rot = cv2.warpAffine(bw, m, (sw, sh), flags=cv2.INTER_NEAREST)
         v = float(np.var(np.sum(rot, axis=1)))
@@ -278,9 +285,9 @@ def _classify_header_cols(col_headers: list[str]) -> dict[str, object]:
             serial_col = idx
         elif station_col is None and ("station" in low or "polling" in low):
             station_col = idx
-        elif "valid" in low and ("total" in low or "vote" in low):
+        elif ("valid" in low or "valld" in low) and ("total" in low or "vote" in low):
             tv_col = idx
-        elif "reject" in low:
+        elif "reject" in low or "roject" in low:
             rej_col = idx
         elif "nota" in low:
             nota_col = idx
@@ -459,6 +466,22 @@ def _extract_pdf_via_anchor_grid(
                         col_tokens[c].append(w.text)
                         break
             col_spec = _classify_header_cols([" ".join(t) for t in col_tokens])
+            if not col_spec and first_data_r > 0:
+                # Fallback for vertical 90-deg rotated header cells (e.g. 2024121920, 2024121948)
+                h_band = arr[max(0, hdr_row_top - 5) : min(arr.shape[0], ys[first_data_r] + 5), :]
+                if h_band.size > 0:
+                    rot_band = cv2.rotate(h_band, cv2.ROTATE_90_CLOCKWISE)
+                    rb_h = rot_band.shape[0]
+                    v_res, _ = ocr(rot_band)
+                    v_tokens: list[list[str]] = [[] for _ in range(len(xs) - 1)]
+                    for box, txt, _sc in (v_res or []):
+                        # After 90 deg CW: original x == rotated y; rotated x == (band_h - original y)
+                        orig_x = sum(float(p[1]) for p in box) / 4.0
+                        for c in range(len(xs) - 1):
+                            if xs[c] - 4 <= orig_x <= xs[c + 1] + 4:
+                                v_tokens[c].append(str(txt).strip())
+                                break
+                    col_spec = _classify_header_cols([" ".join(t) for t in v_tokens])
             if not col_spec:
                 return [], {}, [], 0
         else:
@@ -519,14 +542,16 @@ def _extract_pdf_via_anchor_grid(
             td_c = tend_col + sh if tend_col is not None and 0 <= tend_col + sh < ncols else tend_col
 
             lead = " ".join(rv[: max(1, c_cs[0])]).strip()
-            if page_idx == len(doc) - 1 and not any(k in lead.lower() for k in ("total", "evm", "postal", "polling")):
+            if page_idx == len(doc) - 1 and not any(k in lead.lower() for k in ("total", "evm", "postal", "polling", "recorded")):
                 sr_chk = re.sub(r"\D", "", rv[s_c]) if s_c < len(rv) else ""
-                if not sr_chk or _ci(rv, t_c) > 5000:
-                    strip_crop = _prep_cell_crop(clean[max(0, ys[r] + 2) : max(0, ys[r + 1] - 2), max(0, xs[0] + 2) : max(0, xs[c_cs[0]] - 2)])
-                    if strip_crop is not None:
-                        lead = rec.recognize_batch([strip_crop])[0]
+                if not sr_chk or _ci(rv, t_c) > 3000:
+                    strip_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), max(0, xs[0] - 2) : min(arr.shape[1], xs[c_cs[0]] + 2)]
+                    if strip_rgb.size > 0:
+                        s_res, _ = ocr(strip_rgb)
+                        if s_res:
+                            lead = " ".join(str(t) for _, t, _ in s_res)
 
-            norm_sum = _normalize_summary_label(lead) if any(k in lead.lower() for k in ("total", "evm", "postal", "polling")) else ""
+            norm_sum = _normalize_summary_label(lead) if any(k in lead.lower() for k in ("total", "evm", "postal", "polling", "recorded")) else ""
             cv = [_ci(rv, c) for c in c_cs]
             tv = _ci(rv, t_c)
             rej = _ci(rv, rj_c)
@@ -536,6 +561,31 @@ def _extract_pdf_via_anchor_grid(
             if norm_sum:
                 p_sums[norm_sum] = SummaryVoteRow(norm_sum, dict(zip(cand_names, cv)), tv, rej, nota, tot, tend)
             else:
+                # Focused constraint-guided cell re-read if row fails Gate 1 checksum
+                if sum(cv) != tv or tv + rej + nota != tot:
+                    alt_crops = []
+                    for c in range(ncols):
+                        raw_c = clean[max(0, ys[r] + 1) : max(0, ys[r + 1] - 1), max(0, xs[c] + 1) : max(0, xs[c + 1] - 1)]
+                        if raw_c.size == 0:
+                            alt_crops.append(None)
+                            continue
+                        g = cv2.cvtColor(raw_c, cv2.COLOR_RGB2GRAY) if raw_c.ndim == 3 else raw_c
+                        if int(np.min(g)) > 215:
+                            alt_crops.append(None)
+                            continue
+                        _, otsu = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                        up = cv2.resize(otsu, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+                        alt_crops.append(cv2.copyMakeBorder(up, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255))
+                    alt_rv = rec.recognize_batch(alt_crops)
+                    alt_cv = [_ci(alt_rv, c) for c in c_cs]
+                    alt_tv = _ci(alt_rv, t_c)
+                    alt_rej = _ci(alt_rv, rj_c)
+                    alt_nota = _ci(alt_rv, nt_c)
+                    alt_tot = _ci(alt_rv, tt_c)
+                    alt_tend = _ci(alt_rv, td_c)
+                    if sum(alt_cv) == alt_tv and alt_tv + alt_rej + alt_nota == alt_tot and alt_tv > 0:
+                        rv, cv, tv, rej, nota, tot, tend = alt_rv, alt_cv, alt_tv, alt_rej, alt_nota, alt_tot, alt_tend
+
                 sr = re.sub(r"\D", "", rv[s_c]) if s_c < len(rv) else ""
                 ps = re.sub(r"[^0-9A-Za-z]", "", rv[p_c]) if p_c < len(rv) else sr
                 if not sr and tv == 0 and sum(cv) == 0:
@@ -577,6 +627,8 @@ def _extract_pdf_fallback(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency:
         res, _ = ocr(np.array(_deskew_rgb(np.array(pil_img))))
         pages_words.append(_boxes_to_words(res))
     full_text = " ".join(w.text for pw in pages_words[:2] for w in pw).upper()
+    if ("LIST OF POLLING STATIONS" in full_text or "ANNEXURE-IV" in full_text or "ANNEXURE - IV" in full_text) and "FORM 20" not in full_text and "FINAL RESULT" not in full_text:
+        raise NonForm20PDFError(f"{pdf_path.name} is a Polling Station List (not Form 20)")
     if not any(k in full_text for k in ("FORM 20", "FORM-20", "FINAL RESULT", "POLLING", "ELECTORS", "VALID VOTES")):
         raise NonForm20PDFError(f"{pdf_path.name} missing Form 20 markers on first 2 pages")
     return parse_ocr_word_pages(pdf_path, pages_words)
