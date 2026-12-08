@@ -38,7 +38,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 HF_REPO_ID = "daarshnicsanjeev/mh-delimitation-checkpoints"
 FORM20_REPO_PREFIX = "maharashtra/form20"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
-MAX_RETRIES = 3
+MAX_RETRIES = 5
 MAX_PDF_SECONDS = 9000  # 2.5-hour (2x expected) hard OS-level timeout per PDF
 MAX_SHARD_SECONDS = 5.0 * 3600
 
@@ -59,15 +59,16 @@ VLM_FORM20_PROMPT = (
 
 def _download_pdf(url: str, dest: Path) -> None:
     last_err = ""
-    for _ in range(MAX_RETRIES):
+    for attempt in range(MAX_RETRIES):
         try:
-            r = requests.get(url, timeout=20, verify=False, headers={"User-Agent": "Mozilla/5.0"})
+            r = requests.get(url, timeout=45, verify=False, headers={"User-Agent": "Mozilla/5.0"})
             if r.status_code == 200 and r.content:
                 dest.write_bytes(r.content)
                 return
             last_err = f"HTTP {r.status_code}"
         except Exception as exc:  # noqa: BLE001
             last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(min(10.0, 2.0 * (attempt + 1)))
     raise RuntimeError(f"Download failed after {MAX_RETRIES} retries: {last_err}")
 
 
@@ -78,14 +79,19 @@ def _ollama_extract_page(pil_img: object, model: str) -> dict[str, object]:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=85)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    payload = {
+    payload: dict[str, object] = {
         "model": model,
         "prompt": VLM_FORM20_PROMPT,
         "images": [b64],
+        "format": "json",
+        "think": False,
         "stream": False,
-        "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 4096},
+        "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 8192},
     }
     resp = requests.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload, timeout=600)
+    if resp.status_code == 400 and "think" in resp.text.lower():
+        payload.pop("think", None)
+        resp = requests.post(f"{OLLAMA_BASE_URL}/api/generate", json=payload, timeout=600)
     if resp.status_code != 200:
         raise ScannedPDFError(f"Ollama HTTP {resp.status_code}: {resp.text[:160]}")
     raw_out = str(resp.json().get("response", "")).strip()
@@ -95,10 +101,19 @@ def _ollama_extract_page(pil_img: object, model: str) -> dict[str, object]:
     return json.loads(m.group(0))
 
 
+def _safe_int(val: object, *, field_name: str) -> int:
+    if val is None:
+        return 0
+    s = str(val).strip()
+    if s.lower() in ("", "none", "null", "-", "--", "nil", "nill", "na", "n.a."):
+        return 0
+    return _parse_int(s, field_name=field_name)
+
+
 def _parse_page_dicts(pdf_name: str, page_dicts: list[dict[str, object]]) -> Form20Constituency:
     constituency_name = str(page_dicts[0].get("constituency_name") or "UNKNOWN")
     te_raw = page_dicts[0].get("total_electors")
-    total_electors = _parse_int(str(te_raw), field_name="total_electors") if te_raw is not None else None
+    total_electors = _safe_int(te_raw, field_name="total_electors") if te_raw is not None else None
     candidates = [str(c).strip() for c in (page_dicts[0].get("candidates") or []) if str(c).strip()]
     if not candidates:
         raise ScannedPDFError(f"No candidate columns extracted for {pdf_name}")
@@ -109,9 +124,9 @@ def _parse_page_dicts(pdf_name: str, page_dicts: list[dict[str, object]]) -> For
         for b in p_dict.get("booths") or []:
             raw_votes = b.get("votes") or []
             if isinstance(raw_votes, dict):
-                votes = [_parse_int(str(raw_votes.get(c, 0)), field_name="vote") for c in candidates]
+                votes = [_safe_int(raw_votes.get(c, 0), field_name="vote") for c in candidates]
             else:
-                votes = [_parse_int(str(v), field_name="vote") for v in raw_votes]
+                votes = [_safe_int(v, field_name="vote") for v in raw_votes]
             if len(votes) != len(candidates):
                 raise ScannedPDFError(f"Vote count {len(votes)} != {len(candidates)} candidates")
             booths.append(
@@ -119,30 +134,30 @@ def _parse_page_dicts(pdf_name: str, page_dicts: list[dict[str, object]]) -> For
                     serial_no=str(b.get("serial_no", "")),
                     polling_station=str(b.get("polling_station", "")),
                     candidate_votes=dict(zip(candidates, votes)),
-                    total_valid_votes=_parse_int(str(b.get("total_valid_votes", 0)), field_name="tv"),
-                    rejected_votes=_parse_int(str(b.get("rejected_votes", 0)), field_name="rej"),
-                    nota=_parse_int(str(b.get("nota", 0)), field_name="nota"),
-                    total_votes=_parse_int(str(b.get("total_votes", 0)), field_name="tot"),
-                    tendered_votes=_parse_int(str(b.get("tendered_votes") or 0), field_name="tend"),
+                    total_valid_votes=_safe_int(b.get("total_valid_votes"), field_name="tv"),
+                    rejected_votes=_safe_int(b.get("rejected_votes"), field_name="rej"),
+                    nota=_safe_int(b.get("nota"), field_name="nota"),
+                    total_votes=_safe_int(b.get("total_votes"), field_name="tot"),
+                    tendered_votes=_safe_int(b.get("tendered_votes"), field_name="tend"),
                 )
             )
         for s in p_dict.get("summaries") or []:
             raw_votes = s.get("votes") or []
             if isinstance(raw_votes, dict):
-                votes = [_parse_int(str(raw_votes.get(c, 0)), field_name="sum_vote") for c in candidates]
+                votes = [_safe_int(raw_votes.get(c, 0), field_name="sum_vote") for c in candidates]
             else:
-                votes = [_parse_int(str(v), field_name="sum_vote") for v in raw_votes]
+                votes = [_safe_int(v, field_name="sum_vote") for v in raw_votes]
             if len(votes) != len(candidates):
                 continue
             norm = _normalize_summary_label(str(s.get("label", "")))
             summaries[norm] = SummaryVoteRow(
                 label=norm,
                 candidate_votes=dict(zip(candidates, votes)),
-                total_valid_votes=_parse_int(str(s.get("total_valid_votes", 0)), field_name="sum_tv"),
-                rejected_votes=_parse_int(str(s.get("rejected_votes", 0)), field_name="sum_rej"),
-                nota=_parse_int(str(s.get("nota", 0)), field_name="sum_nota"),
-                total_votes=_parse_int(str(s.get("total_votes", 0)), field_name="sum_tot"),
-                tendered_votes=_parse_int(str(s.get("tendered_votes") or 0), field_name="sum_tend"),
+                total_valid_votes=_safe_int(s.get("total_valid_votes"), field_name="sum_tv"),
+                rejected_votes=_safe_int(s.get("rejected_votes"), field_name="sum_rej"),
+                nota=_safe_int(s.get("nota"), field_name="sum_nota"),
+                total_votes=_safe_int(s.get("total_votes"), field_name="sum_tot"),
+                tendered_votes=_safe_int(s.get("tendered_votes"), field_name="sum_tend"),
             )
 
     if not booths:
