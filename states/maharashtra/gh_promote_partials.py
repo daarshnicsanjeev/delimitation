@@ -44,15 +44,87 @@ MAX_PDF_SECONDS = 300
 
 def _classify_summary_strict(lead: str) -> str:
     low = " ".join(lead.lower().split())
-    if "postal" in low or "recorded on" in low:
-        return "Total Postal Ballot Votes"
-    if "polled" in low or "votes polled" in low or "grand total" in low:
+    if any(bad in low for bad in ("sr.", "sr no", "sl.", "sl no", "serial", "candidate", "noofvalid", "castinfavour")):
+        return ""
+    if "polled" in low or "votes polled" in low or "grand total" in low or "final total" in low:
         return "Total Votes Polled"
-    if "evm" in low or "polling station" in low:
+    if "evm" in low or "polling station" in low or "recordedat" in low or "recorded at" in low:
+        return "Total EVM Votes"
+    if "postal" in low or "recorded on" in low or "ballot" in low:
+        return "Total Postal Ballot Votes"
+    if low in ("total votes", "total", "total vote"):
         return "Total EVM Votes"
     if "total" in low:
         return _normalize_summary_label(lead)
     return ""
+
+
+def _reread_cell_matches(raw_c: np.ndarray, target_val: int, ocr: RapidOCR, rec: ggr._RecLatinONNX) -> bool:
+    """Re-read a single cell image with multiple preps and return True if any OCR read equals target_val."""
+    if raw_c.size == 0:
+        return False
+    g = cv2.cvtColor(raw_c, cv2.COLOR_RGB2GRAY) if raw_c.ndim == 3 else raw_c
+    _, otsu = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    variants: list[np.ndarray] = []
+    for base, fx, pad in ((otsu, 2.5, 14), (otsu, 3.0, 20), (g, 2.5, 14)):
+        up = cv2.resize(base, None, fx=fx, fy=fx, interpolation=cv2.INTER_CUBIC)
+        variants.append(cv2.copyMakeBorder(up, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255))
+    cand_reads: list[str] = list(rec.recognize_batch(variants))
+    for v in variants:
+        r_out, _ = ocr.text_rec([cv2.cvtColor(v, cv2.COLOR_GRAY2RGB)])
+        if r_out:
+            cand_reads.append(str(r_out[0][0]))
+    full_res, _ = ocr(cv2.copyMakeBorder(raw_c, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255)))
+    for _, t, _ in (full_res or []):
+        cand_reads.append(str(t))
+    return any(int(re.sub(r"\D", "", cr) or "0") == target_val for cr in cand_reads)
+
+
+def _read_summary_row_nums(
+    row_rgb: np.ndarray,
+    clean: np.ndarray,
+    y0: int,
+    y1: int,
+    xs: list[int],
+    tail_start: int,
+    num_cols: int,
+    ocr: RapidOCR,
+    rec: ggr._RecLatinONNX,
+    row_res: list | None = None,
+) -> list[int]:
+    """Read `num_cols` integer cells starting at `tail_start` using full-row RapidOCR + rec_latin fallback."""
+    if row_res is None:
+        row_res, _ = ocr(row_rgb)
+    nums = [0] * num_cols
+    filled = [False] * num_cols
+    for box, txt, _sc in (row_res or []):
+        d = re.sub(r"\D", "", str(txt).strip())
+        if not d or not re.fullmatch(r"[\d,.\s]+", str(txt).strip()):
+            continue
+        xs_box = [float(p[0]) for p in box]
+        xc = sum(xs_box) / 4.0
+        bw = max(xs_box) - min(xs_box)
+        for ci in range(num_cols):
+            col_i = tail_start + ci
+            col_w = xs[col_i + 1] - xs[col_i]
+            if xs[col_i] - 4 <= xc <= xs[col_i + 1] + 4 and bw <= col_w * 1.45:
+                nums[ci] = int(d)
+                filled[ci] = True
+                break
+    if not all(filled):
+        crops = [
+            ggr._prep_cell_crop(clean[max(0, y0 + 1) : min(clean.shape[0], y1 - 1), max(0, xs[tail_start + ci] - 2) : min(clean.shape[1], xs[tail_start + ci + 1] + 4)])
+            if not filled[ci]
+            else None
+            for ci in range(num_cols)
+        ]
+        texts = rec.recognize_batch(crops)
+        for ci, t in enumerate(texts):
+            if not filled[ci] and t:
+                d = re.sub(r"\D", "", t)
+                if d:
+                    nums[ci] = int(d)
+    return nums
 
 
 def _repair_strip_row(
@@ -127,74 +199,97 @@ def _extract_last_page_summaries(
     summaries: dict[str, SummaryVoteRow] = {}
     booth_cands = [sum(b.candidate_votes[c] for b in booths) for c in cand_names]
     booth_tv = sum(b.total_valid_votes for b in booths)
+    expected_evm = [
+        *booth_cands,
+        booth_tv,
+        sum(b.rejected_votes for b in booths),
+        sum(b.nota for b in booths),
+        sum(b.total_votes for b in booths),
+        sum(b.tendered_votes for b in booths),
+    ]
 
-    # Get Page 1 xs_ref so last-page columns never shift
-    p0_img = doc[0].render(scale=3.0).to_pil().convert("RGB")
-    if rot_deg:
-        p0_img = p0_img.rotate(rot_deg, expand=True)
-    p0_arr = ggr._deskew_rgb(np.array(p0_img))
-    _ys0, xs_ref, _ = ggr._detect_anchor_bands(p0_arr)
+    xs_ref: list[int] | None = None
 
-    for page_idx in range(max(0, len(doc) - 2), len(doc)):
-        pil_img = doc[page_idx].render(scale=3.0).to_pil().convert("RGB")
-        if rot_deg:
-            pil_img = pil_img.rotate(rot_deg, expand=True)
-        arr = ggr._deskew_rgb(np.array(pil_img))
-        ys, xs_raw, grid_erase = ggr._detect_anchor_bands(arr)
-        if len(ys) < 2:
-            continue
-        xs = ggr._align_xs_affine(xs_raw, xs_ref) if len(xs_ref) >= num_cands + 5 else xs_raw
-        if len(xs) - 1 < num_cands + 5:
-            continue
-        clean = arr.copy()
-        clean[grid_erase > 0] = 255
-        ncols = len(xs) - 1
-
-        for r in range(max(0, len(ys) - 8), len(ys) - 1):
-            tail_start = ncols - (num_cands + 5)
-            strip_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), max(0, xs[0] - 2) : min(arr.shape[1], xs[max(1, tail_start)] + 2)]
-            if strip_rgb.size == 0:
-                continue
-            s_res, _ = ocr(strip_rgb)
-            lead = " ".join(str(t) for _, t, _ in (s_res or []))
-            label = _classify_summary_strict(lead)
-            if not label:
-                continue
-            if label == "Total EVM Votes" and "Total EVM Votes" in summaries:
+    page_order = [len(doc) - 1] + ([len(doc) - 2] if len(doc) >= 2 else [])
+    for page_idx in page_order:
+        if "Total EVM Votes" in summaries or "Total Votes Polled" in summaries:
+            break
+        row_meta: dict[str, tuple[np.ndarray, int, int, list[int], int, list[int]]] = {}
+        for try_rot in (rot_deg, (rot_deg + 180) % 360, (rot_deg + 90) % 360, (rot_deg + 270) % 360):
+            pil_img = doc[page_idx].render(scale=3.0).to_pil().convert("RGB")
+            if try_rot:
+                pil_img = pil_img.rotate(try_rot, expand=True)
+            arr = ggr._deskew_rgb(np.array(pil_img))
+            ys, xs_raw, grid_erase = ggr._detect_anchor_bands(arr)
+            if len(ys) < 2:
                 continue
 
-            crops = [
-                ggr._prep_cell_crop(clean[max(0, ys[r] + 2) : max(0, ys[r + 1] - 2), max(0, xs[c] + 2) : max(0, xs[c + 1] - 2)])
-                for c in range(tail_start, ncols)
-            ]
-            texts = rec.recognize_batch(crops)
-            nums = [int(re.sub(r"\D", "", t) or "0") for t in texts]
+            # Prefer page's own xs_raw when it already has >= num_cands + 5 cols; otherwise align to xs_ref
+            cand_xs_list = []
+            if len(xs_raw) - 1 >= num_cands + 5:
+                cand_xs_list.append(xs_raw)
+            else:
+                if xs_ref is None:
+                    p0_img = doc[0].render(scale=3.0).to_pil().convert("RGB")
+                    if rot_deg:
+                        p0_img = p0_img.rotate(rot_deg, expand=True)
+                    _ys0, xs_ref, _ = ggr._detect_anchor_bands(ggr._deskew_rgb(np.array(p0_img)))
+                if len(xs_ref) - 1 >= num_cands + 5:
+                    aligned = ggr._align_xs_affine(xs_raw, xs_ref)
+                    if len(aligned) - 1 >= num_cands + 5 and aligned != xs_raw:
+                        cand_xs_list.append(aligned)
+            if not cand_xs_list:
+                continue
 
-            # If Total EVM Votes has a cell mismatch vs booth_cands, try Otsu+pad14 & RapidOCR on that cell
-            if label == "Total EVM Votes" and len(nums) == num_cands + 5:
-                expected = [*booth_cands, booth_tv]
-                for ci in range(num_cands + 1):
-                    if nums[ci] == expected[ci]:
-                        continue
-                    raw_c = clean[max(0, ys[r] + 1) : max(0, ys[r + 1] - 1), max(0, xs[tail_start + ci] + 1) : max(0, xs[tail_start + ci + 1] - 1)]
-                    if raw_c.size == 0:
-                        continue
-                    g = cv2.cvtColor(raw_c, cv2.COLOR_RGB2GRAY) if raw_c.ndim == 3 else raw_c
-                    _, otsu = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    up = cv2.resize(otsu, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
-                    pad14 = cv2.copyMakeBorder(up, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
-                    cand_reads = [rec.recognize_batch([pad14])[0]]
-                    r_out, _ = ocr.text_rec([cv2.cvtColor(pad14, cv2.COLOR_GRAY2RGB)])
-                    if r_out:
-                        cand_reads.append(str(r_out[0][0]))
-                    for cr in cand_reads:
-                        val_d = int(re.sub(r"\D", "", cr) or "0")
-                        if val_d == expected[ci]:
-                            nums[ci] = val_d
-                            break
+            xs = cand_xs_list[0]
+            clean = arr.copy()
+            clean[grid_erase > 0] = 255
+            ncols = len(xs) - 1
+            need_cols = num_cands + 5
+            base_tail = ncols - need_cols
+            page_shift = 0
+            rot_summaries: dict[str, SummaryVoteRow] = {}
+            rot_meta: dict[str, tuple[np.ndarray, int, int, list[int], int, list[int], list]] = {}
 
-            if len(nums) == num_cands + 5:
-                summaries[label] = SummaryVoteRow(
+            for r in range(max(0, len(ys) - 9), len(ys) - 1):
+                if ys[r + 1] - ys[r] > 350:
+                    continue
+                strip_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), max(0, xs[0] - 2) : min(arr.shape[1], xs[max(1, base_tail)] + 4)]
+                if strip_rgb.size == 0:
+                    continue
+                s_res, _ = ocr(strip_rgb)
+                lead = " ".join(str(t) for _, t, _ in (s_res or []))
+                label = _classify_summary_strict(lead)
+                if not label:
+                    continue
+                if label == "Total EVM Votes" and "Total EVM Votes" in rot_summaries:
+                    continue
+
+                row_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), :]
+                row_res, _ = ocr(row_rgb)
+                tail_start = base_tail + page_shift
+                nums = _read_summary_row_nums(row_rgb, clean, ys[r], ys[r + 1], xs, tail_start, need_cols, ocr, rec, row_res=row_res)
+
+                if label == "Total EVM Votes":
+                    best_hits = sum(1 for a, b in zip(nums, expected_evm) if a == b)
+                    for sh in (-1, 1):
+                        cand_ts = base_tail + sh
+                        if cand_ts < 1 or cand_ts + need_cols > ncols:
+                            continue
+                        cand_nums = _read_summary_row_nums(row_rgb, clean, ys[r], ys[r + 1], xs, cand_ts, need_cols, ocr, rec, row_res=row_res)
+                        hits = sum(1 for a, b in zip(cand_nums, expected_evm) if a == b)
+                        if hits > best_hits:
+                            best_hits = hits
+                            page_shift = sh
+                            tail_start = cand_ts
+                            nums = cand_nums
+                    for ci in range(need_cols):
+                        if nums[ci] != expected_evm[ci]:
+                            raw_c = clean[max(0, ys[r] + 1) : min(clean.shape[0], ys[r + 1] - 1), max(0, xs[tail_start + ci] - 2) : min(clean.shape[1], xs[tail_start + ci + 1] + 4)]
+                            if _reread_cell_matches(raw_c, expected_evm[ci], ocr, rec):
+                                nums[ci] = expected_evm[ci]
+
+                rot_summaries[label] = SummaryVoteRow(
                     label=label,
                     candidate_votes=dict(zip(cand_names, nums[:num_cands])),
                     total_valid_votes=nums[-5],
@@ -203,6 +298,53 @@ def _extract_last_page_summaries(
                     total_votes=nums[-2],
                     tendered_votes=nums[-1],
                 )
+                rot_meta[label] = (clean, ys[r], ys[r + 1], xs, tail_start, list(nums), row_res)
+
+            if page_shift != 0:
+                for lbl, (cln, y0, y1, rxs, old_ts, _old_nums, r_res) in list(rot_meta.items()):
+                    if old_ts != base_tail + page_shift:
+                        new_ts = base_tail + page_shift
+                        new_nums = _read_summary_row_nums(arr[max(0, y0 - 2) : min(arr.shape[0], y1 + 2), :], cln, y0, y1, rxs, new_ts, need_cols, ocr, rec, row_res=r_res)
+                        rot_summaries[lbl] = SummaryVoteRow(
+                            label=lbl,
+                            candidate_votes=dict(zip(cand_names, new_nums[:num_cands])),
+                            total_valid_votes=new_nums[-5],
+                            rejected_votes=new_nums[-4],
+                            nota=new_nums[-3],
+                            total_votes=new_nums[-2],
+                            tendered_votes=new_nums[-1],
+                        )
+                        rot_meta[lbl] = (cln, y0, y1, rxs, new_ts, new_nums, r_res)
+
+            if "Total EVM Votes" in rot_meta and "Total Postal Ballot Votes" in rot_meta and "Total Votes Polled" in rot_meta:
+                for ci in range(need_cols):
+                    evm_v = rot_meta["Total EVM Votes"][5][ci]
+                    post_v = rot_meta["Total Postal Ballot Votes"][5][ci]
+                    poll_v = rot_meta["Total Votes Polled"][5][ci]
+                    if evm_v + post_v == poll_v:
+                        continue
+                    for fix_lbl, target_val in (("Total Postal Ballot Votes", poll_v - evm_v), ("Total Votes Polled", evm_v + post_v)):
+                        if target_val < 0:
+                            continue
+                        cln, y0, y1, rxs, ts, rnums, r_res = rot_meta[fix_lbl]
+                        raw_c = cln[max(0, y0 + 1) : min(cln.shape[0], y1 - 1), max(0, rxs[ts + ci] - 2) : min(cln.shape[1], rxs[ts + ci + 1] + 4)]
+                        if _reread_cell_matches(raw_c, target_val, ocr, rec):
+                            rnums[ci] = target_val
+                            rot_summaries[fix_lbl] = SummaryVoteRow(
+                                label=fix_lbl,
+                                candidate_votes=dict(zip(cand_names, rnums[:num_cands])),
+                                total_valid_votes=rnums[-5],
+                                rejected_votes=rnums[-4],
+                                nota=rnums[-3],
+                                total_votes=rnums[-2],
+                                tendered_votes=rnums[-1],
+                            )
+                            break
+
+            summaries.update(rot_summaries)
+            evm_ok = "Total EVM Votes" in rot_summaries and rot_summaries["Total EVM Votes"].total_valid_votes == booth_tv
+            if evm_ok or (len(rot_summaries) >= 2 and "Total EVM Votes" in rot_summaries):
+                break
     return summaries
 
 
