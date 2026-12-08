@@ -116,30 +116,43 @@ def _repair_strip_row(
 def _extract_last_page_summaries(
     pdf_path: Path,
     cand_names: list[str],
+    booths: list[BoothVoteRow],
     ocr: RapidOCR,
     rec: ggr._RecLatinONNX,
 ) -> dict[str, SummaryVoteRow]:
-    """Re-extract only the last 1-2 pages' summary rows with strict EVM/Postal/Polled labels."""
+    """Re-extract the last 1-2 pages' summary rows aligned to Page 1's xs_ref with Otsu/RapidOCR fallback."""
     doc = pdfium.PdfDocument(str(pdf_path))
     rot_deg = ggr._detect_rotation_smart(ocr, doc[0])
     num_cands = len(cand_names)
     summaries: dict[str, SummaryVoteRow] = {}
+    booth_cands = [sum(b.candidate_votes[c] for b in booths) for c in cand_names]
+    booth_tv = sum(b.total_valid_votes for b in booths)
+
+    # Get Page 1 xs_ref so last-page columns never shift
+    p0_img = doc[0].render(scale=3.0).to_pil().convert("RGB")
+    if rot_deg:
+        p0_img = p0_img.rotate(rot_deg, expand=True)
+    p0_arr = ggr._deskew_rgb(np.array(p0_img))
+    _ys0, xs_ref, _ = ggr._detect_anchor_bands(p0_arr)
 
     for page_idx in range(max(0, len(doc) - 2), len(doc)):
         pil_img = doc[page_idx].render(scale=3.0).to_pil().convert("RGB")
         if rot_deg:
             pil_img = pil_img.rotate(rot_deg, expand=True)
         arr = ggr._deskew_rgb(np.array(pil_img))
-        ys, xs, grid_erase = ggr._detect_anchor_bands(arr)
-        if len(xs) - 1 < num_cands + 5 or len(ys) < 2:
+        ys, xs_raw, grid_erase = ggr._detect_anchor_bands(arr)
+        if len(ys) < 2:
+            continue
+        xs = ggr._align_xs_affine(xs_raw, xs_ref) if len(xs_ref) >= num_cands + 5 else xs_raw
+        if len(xs) - 1 < num_cands + 5:
             continue
         clean = arr.copy()
         clean[grid_erase > 0] = 255
         ncols = len(xs) - 1
 
-        # Check bottom 6 rows of the page
-        for r in range(max(0, len(ys) - 7), len(ys) - 1):
-            strip_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), max(0, xs[0] - 2) : min(arr.shape[1], xs[max(1, ncols - (num_cands + 5))] + 2)]
+        for r in range(max(0, len(ys) - 8), len(ys) - 1):
+            tail_start = ncols - (num_cands + 5)
+            strip_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), max(0, xs[0] - 2) : min(arr.shape[1], xs[max(1, tail_start)] + 2)]
             if strip_rgb.size == 0:
                 continue
             s_res, _ = ocr(strip_rgb)
@@ -147,13 +160,39 @@ def _extract_last_page_summaries(
             label = _classify_summary_strict(lead)
             if not label:
                 continue
-            tail_start = ncols - (num_cands + 5)
+            if label == "Total EVM Votes" and "Total EVM Votes" in summaries:
+                continue
+
             crops = [
                 ggr._prep_cell_crop(clean[max(0, ys[r] + 2) : max(0, ys[r + 1] - 2), max(0, xs[c] + 2) : max(0, xs[c + 1] - 2)])
                 for c in range(tail_start, ncols)
             ]
             texts = rec.recognize_batch(crops)
             nums = [int(re.sub(r"\D", "", t) or "0") for t in texts]
+
+            # If Total EVM Votes has a cell mismatch vs booth_cands, try Otsu+pad14 & RapidOCR on that cell
+            if label == "Total EVM Votes" and len(nums) == num_cands + 5:
+                expected = [*booth_cands, booth_tv]
+                for ci in range(num_cands + 1):
+                    if nums[ci] == expected[ci]:
+                        continue
+                    raw_c = clean[max(0, ys[r] + 1) : max(0, ys[r + 1] - 1), max(0, xs[tail_start + ci] + 1) : max(0, xs[tail_start + ci + 1] - 1)]
+                    if raw_c.size == 0:
+                        continue
+                    g = cv2.cvtColor(raw_c, cv2.COLOR_RGB2GRAY) if raw_c.ndim == 3 else raw_c
+                    _, otsu = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                    up = cv2.resize(otsu, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+                    pad14 = cv2.copyMakeBorder(up, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
+                    cand_reads = [rec.recognize_batch([pad14])[0]]
+                    r_out, _ = ocr.text_rec([cv2.cvtColor(pad14, cv2.COLOR_GRAY2RGB)])
+                    if r_out:
+                        cand_reads.append(str(r_out[0][0]))
+                    for cr in cand_reads:
+                        val_d = int(re.sub(r"\D", "", cr) or "0")
+                        if val_d == expected[ci]:
+                            nums[ci] = val_d
+                            break
+
             if len(nums) == num_cands + 5:
                 summaries[label] = SummaryVoteRow(
                     label=label,
@@ -247,7 +286,7 @@ def _process_partial_stem(
 
     pdf_path = work_dir / f"{stem}.pdf"
     ggr._download_pdf(url, pdf_path)
-    summaries = _extract_last_page_summaries(pdf_path, cand_names, ocr, rec)
+    summaries = _extract_last_page_summaries(pdf_path, cand_names, booths, ocr, rec)
 
     parsed = Form20Constituency(f"{stem}.pdf", "UNKNOWN", None, cand_names, booths, summaries)
     validate_form20_checksums(parsed)
