@@ -326,7 +326,85 @@ def _ci(rv: list[str], col: int | None) -> int:
     return int(d) if d else 0
 
 
-def _extract_pdf_via_anchor_grid(pdf_path: Path, ocr: RapidOCR, rec: _RecLatinONNX) -> Form20Constituency | None:
+def _booth_is_valid(b: BoothVoteRow) -> bool:
+    return (
+        sum(b.candidate_votes.values()) == b.total_valid_votes
+        and b.total_valid_votes + b.rejected_votes + b.nota == b.total_votes
+    )
+
+
+def _save_partial_and_crops(
+    stem: str,
+    parsed: Form20Constituency,
+    row_meta: list[tuple[int, int, int, int]],
+    pdf_path: Path,
+    rot_deg: int,
+    stage_dir: Path,
+) -> None:
+    """Save Gate-1-valid booth rows and cropped PNGs of only the failing rows under partial/."""
+    import csv
+    from PIL import Image
+
+    partial_dir = stage_dir / "partial"
+    partial_dir.mkdir(parents=True, exist_ok=True)
+    ok_booths = [b for b in parsed.booths if _booth_is_valid(b)]
+    bad_items = [(idx, b) for idx, b in enumerate(parsed.booths) if not _booth_is_valid(b)]
+    if ok_booths:
+        csv_p = partial_dir / f"{stem}_partial_booths.csv"
+        fieldnames = ["serial_no", "polling_station", *parsed.candidates, "total_valid_votes", "rejected_votes", "nota", "total_votes", "tendered_votes"]
+        with csv_p.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            for b in ok_booths:
+                writer.writerow({
+                    "serial_no": b.serial_no,
+                    "polling_station": b.polling_station,
+                    **b.candidate_votes,
+                    "total_valid_votes": b.total_valid_votes,
+                    "rejected_votes": b.rejected_votes,
+                    "nota": b.nota,
+                    "total_votes": b.total_votes,
+                    "tendered_votes": b.tendered_votes,
+                })
+
+    discrepancies = [
+        {
+            "idx": idx,
+            "serial_no": b.serial_no,
+            "cand_sum": sum(b.candidate_votes.values()),
+            "total_valid_votes": b.total_valid_votes,
+            "expected_total": b.total_valid_votes + b.rejected_votes + b.nota,
+            "total_votes": b.total_votes,
+        }
+        for idx, b in bad_items
+    ]
+    (partial_dir / f"{stem}_discrepancies.json").write_text(
+        json.dumps({"stem": stem, "ok_booths": len(ok_booths), "total_booths": len(parsed.booths), "bad": discrepancies}, indent=2),
+        encoding="utf-8",
+    )
+
+    if bad_items and row_meta:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        page_cache: dict[int, np.ndarray] = {}
+        for idx, b in bad_items[:20]:
+            if idx >= len(row_meta):
+                continue
+            pg_idx, pg_rot, y1, y2 = row_meta[idx]
+            if pg_idx not in page_cache and pg_idx < len(doc):
+                im = doc[pg_idx].render(scale=3.0).to_pil().convert("RGB")
+                if pg_rot:
+                    im = im.rotate(pg_rot, expand=True)
+                page_cache[pg_idx] = _deskew_rgb(np.array(im))
+            arr = page_cache.get(pg_idx)
+            if arr is not None:
+                strip = arr[max(0, y1 - 4) : min(arr.shape[0], y2 + 4), :]
+                if strip.size > 0:
+                    Image.fromarray(strip).save(partial_dir / f"{stem}_bad_{idx}_{b.serial_no}.png")
+
+
+def _extract_pdf_via_anchor_grid(
+    pdf_path: Path, ocr: RapidOCR, rec: _RecLatinONNX
+) -> tuple[Form20Constituency | None, list[tuple[int, int, int, int]], int]:
     doc = pdfium.PdfDocument(str(pdf_path))
     if len(doc) == 0:
         raise ScannedPDFError(f"{pdf_path.name} has 0 pages")
@@ -338,17 +416,17 @@ def _extract_pdf_via_anchor_grid(pdf_path: Path, ocr: RapidOCR, rec: _RecLatinON
     xs_ref: list[int] = []
     booths: list[BoothVoteRow] = []
     summaries: dict[str, SummaryVoteRow] = {}
+    row_meta: list[tuple[int, int, int, int]] = []
 
-    for page_idx, page in enumerate(doc):
-        pil_img = page.render(scale=3.0).to_pil().convert("RGB")
-        if rot_deg:
-            pil_img = pil_img.rotate(rot_deg, expand=True)
+    def _run_page(page_idx: int, page_obj: object, use_rot: int) -> tuple[list[BoothVoteRow], dict[str, SummaryVoteRow], list[tuple[int, int, int, int]], int]:
+        nonlocal constituency_name, total_electors, col_spec, xs_ref
+        pil_img = page_obj.render(scale=3.0).to_pil().convert("RGB")  # type: ignore[attr-defined]
+        if use_rot:
+            pil_img = pil_img.rotate(use_rot, expand=True)
         arr = _deskew_rgb(np.array(pil_img))
         ys, xs_raw, grid_erase = _detect_anchor_bands(arr)
         if len(xs_raw) < 6 or len(ys) < 4:
-            if page_idx == 0:
-                return None
-            continue
+            return [], {}, [], 0
 
         row_heights = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
         med_rh = median(row_heights) if row_heights else 30
@@ -357,7 +435,7 @@ def _extract_pdf_via_anchor_grid(pdf_path: Path, ocr: RapidOCR, rec: _RecLatinON
             if rh > med_rh * 1.6 and r < 4:
                 first_data_r = r + 1
 
-        if page_idx == 0:
+        if page_idx == 0 and not col_spec:
             xs_ref = xs_raw
             xs = xs_raw
             header_bottom = max(ys[first_data_r] + 3 if first_data_r > 0 else ys[0] + 3, int(arr.shape[0] * 0.35))
@@ -382,7 +460,7 @@ def _extract_pdf_via_anchor_grid(pdf_path: Path, ocr: RapidOCR, rec: _RecLatinON
                         break
             col_spec = _classify_header_cols([" ".join(t) for t in col_tokens])
             if not col_spec:
-                return None
+                return [], {}, [], 0
         else:
             xs = _align_xs_affine(xs_raw, xs_ref)
 
@@ -423,6 +501,9 @@ def _extract_pdf_via_anchor_grid(pdf_path: Path, ocr: RapidOCR, rec: _RecLatinON
                 best_hits = hits
                 best_shift = sh
 
+        p_booths: list[BoothVoteRow] = []
+        p_sums: dict[str, SummaryVoteRow] = {}
+        p_meta: list[tuple[int, int, int, int]] = []
         for r_i, r in enumerate(data_rows):
             rv = texts[r_i * ncols : (r_i + 1) * ncols]
             if not any(rv):
@@ -453,17 +534,36 @@ def _extract_pdf_via_anchor_grid(pdf_path: Path, ocr: RapidOCR, rec: _RecLatinON
             tot = _ci(rv, tt_c)
             tend = _ci(rv, td_c)
             if norm_sum:
-                summaries[norm_sum] = SummaryVoteRow(norm_sum, dict(zip(cand_names, cv)), tv, rej, nota, tot, tend)
+                p_sums[norm_sum] = SummaryVoteRow(norm_sum, dict(zip(cand_names, cv)), tv, rej, nota, tot, tend)
             else:
                 sr = re.sub(r"\D", "", rv[s_c]) if s_c < len(rv) else ""
                 ps = re.sub(r"[^0-9A-Za-z]", "", rv[p_c]) if p_c < len(rv) else sr
                 if not sr and tv == 0 and sum(cv) == 0:
                     continue
-                booths.append(BoothVoteRow(sr or str(len(booths) + 1), ps or sr or str(len(booths) + 1), dict(zip(cand_names, cv)), tv, rej, nota, tot, tend))
+                p_booths.append(BoothVoteRow(sr or str(len(booths) + len(p_booths) + 1), ps or sr or str(len(booths) + len(p_booths) + 1), dict(zip(cand_names, cv)), tv, rej, nota, tot, tend))
+                p_meta.append((page_idx, use_rot, ys[r], ys[r + 1]))
+        ok_cnt = sum(1 for b in p_booths if _booth_is_valid(b))
+        return p_booths, p_sums, p_meta, ok_cnt
+
+    for page_idx, page in enumerate(doc):
+        p_booths, p_sums, p_meta, ok_cnt = _run_page(page_idx, page, rot_deg)
+        if page_idx == 0 and not col_spec:
+            return None, [], rot_deg
+        # Per-page fallback rotation when a continuation page yields 0 valid booths
+        if page_idx > 0 and ok_cnt == 0:
+            best_res = (p_booths, p_sums, p_meta, ok_cnt)
+            for alt in ((rot_deg + 90) % 360, (rot_deg + 180) % 360, (rot_deg + 270) % 360):
+                cand_res = _run_page(page_idx, page, alt)
+                if cand_res[3] > best_res[3]:
+                    best_res = cand_res
+            p_booths, p_sums, p_meta, ok_cnt = best_res
+        booths.extend(p_booths)
+        summaries.update(p_sums)
+        row_meta.extend(p_meta)
 
     if not booths:
-        return None
-    return Form20Constituency(pdf_path.name, constituency_name, total_electors, cand_names, booths, summaries)
+        return None, [], rot_deg
+    return Form20Constituency(pdf_path.name, constituency_name, total_electors, col_spec["cand_names"], booths, summaries), row_meta, rot_deg  # type: ignore[arg-type]
 
 
 def _extract_pdf_fallback(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency:
@@ -488,13 +588,18 @@ def _process_single_pdf(stem: str, url: str, stage_dir: Path, work_dir: Path) ->
 
     ocr = RapidOCR()
     rec = _RecLatinONNX(_find_ocria_dir())
-    parsed = _extract_pdf_via_anchor_grid(pdf_path, ocr, rec)
+    parsed, row_meta, rot_deg = _extract_pdf_via_anchor_grid(pdf_path, ocr, rec)
     mode = "anchor_rec_latin"
     if parsed is None:
         mode = "rapidocr_fallback"
         parsed = _extract_pdf_fallback(pdf_path, ocr)
 
-    validate_form20_checksums(parsed)
+    try:
+        validate_form20_checksums(parsed)
+    except AssertionError:
+        if row_meta:
+            _save_partial_and_crops(stem, parsed, row_meta, pdf_path, rot_deg, stage_dir)
+        raise
     csv_path, json_path = export_form20_outputs(parsed, stage_dir, stem=stem)
     return {"status": "pass", "csv": str(csv_path), "json": str(json_path), "booths": len(parsed.booths), "mode": mode}
 
@@ -557,6 +662,11 @@ def _commit_staged_results(api: HfApi, stage_dir: Path, shard: int) -> None:
         ops.append(CommitOperationDelete(path_in_repo=f"{prefix}{stem}_error.json"))
     for err_p in sorted(stage_dir.glob("*_error.json")):
         ops.append(CommitOperationAdd(path_in_repo=f"{prefix}{err_p.name}", path_or_fileobj=str(err_p)))
+    partial_dir = stage_dir / "partial"
+    if partial_dir.exists():
+        for part_p in sorted(partial_dir.iterdir()):
+            if part_p.is_file():
+                ops.append(CommitOperationAdd(path_in_repo=f"maharashtra/form20_partial/{part_p.name}", path_or_fileobj=str(part_p)))
     if not ops:
         print(f"Shard {shard}: 0 staged operations to commit.")
         return
