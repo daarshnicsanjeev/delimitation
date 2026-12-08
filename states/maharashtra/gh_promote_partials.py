@@ -59,7 +59,13 @@ def _classify_summary_strict(lead: str) -> str:
     return ""
 
 
-def _reread_cell_matches(raw_c: np.ndarray, target_val: int, ocr: RapidOCR, rec: ggr._RecLatinONNX) -> bool:
+def _reread_cell_matches(
+    raw_c: np.ndarray,
+    target_val: int,
+    ocr: RapidOCR,
+    rec: ggr._RecLatinONNX,
+    raw_strip: np.ndarray | None = None,
+) -> bool:
     """Re-read a single cell image with multiple preps and return True if any OCR read equals target_val."""
     if raw_c.size == 0:
         return False
@@ -77,7 +83,23 @@ def _reread_cell_matches(raw_c: np.ndarray, target_val: int, ocr: RapidOCR, rec:
     full_res, _ = ocr(cv2.copyMakeBorder(raw_c, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255)))
     for _, t, _ in (full_res or []):
         cand_reads.append(str(t))
-    return any(int(re.sub(r"\D", "", cr) or "0") == target_val for cr in cand_reads)
+    if any(int(re.sub(r"\D", "", cr) or "0") == target_val for cr in cand_reads):
+        return True
+
+    if raw_strip is not None and raw_strip.size > 0:
+        gs = cv2.cvtColor(raw_strip, cv2.COLOR_RGB2GRAY) if raw_strip.ndim == 3 else raw_strip
+        _, bw = cv2.threshold(gs, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        h_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (35, 1)))
+        clean_inv = 255 - cv2.subtract(bw, h_lines)
+        for crop in (clean_inv, clean_inv[7:, :] if clean_inv.shape[0] > 18 else clean_inv):
+            up = cv2.resize(crop, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+            p20 = cv2.copyMakeBorder(up, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+            reads = [rec.recognize_batch([p20])[0]]
+            m_res, _ = ocr(cv2.cvtColor(p20, cv2.COLOR_GRAY2RGB))
+            reads.extend(str(t) for _, t, _ in (m_res or []))
+            if any(int(re.sub(r"\D", "", cr) or "0") == target_val for cr in reads):
+                return True
+    return False
 
 
 def _read_summary_row_nums(
@@ -127,15 +149,14 @@ def _read_summary_row_nums(
     return nums
 
 
-def _repair_strip_row(
-    strip_png: Path,
+def _repair_strip_arr(
+    arr: np.ndarray,
     num_cands: int,
     has_five_tail: bool,
     rec: ggr._RecLatinONNX,
     ocr: RapidOCR,
 ) -> list[int] | None:
-    """Re-crop columns on a failing row PNG strip with Otsu/padding variants until Gate-1 row sum matches."""
-    arr = cv2.cvtColor(cv2.imread(str(strip_png)), cv2.COLOR_BGR2RGB)
+    """Re-crop columns on a failing row RGB array with Otsu/padding variants until Gate-1 row sum matches."""
     if arr is None or arr.size == 0:
         return None
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
@@ -151,6 +172,10 @@ def _repair_strip_row(
     clean = arr.copy()
     v_dil = cv2.dilate(v_mask, np.ones((3, 3), np.uint8))
     clean[v_dil > 0] = 255
+    # Also erase any top/bottom horizontal grid lines so thin 17px rows do not clip/merge digits
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (45, 1))
+    h_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_kernel)
+    clean[h_mask > 0] = 255
     ncols = len(xs) - 1
     start_c = ncols - min_cols  # right-aligned from trailing summary cols
 
@@ -177,12 +202,139 @@ def _repair_strip_row(
                 if has_five_tail:
                     tv, rej, nota, tot, tend = nums[-5:]
                     if sum(cands) == tv and tv + rej + nota == tot and tv > 0:
-                        return [0] * 0 + cands + [tv, rej, nota, tot, tend]
+                        return cands + [tv, rej, nota, tot, tend]
                 else:
                     tv, rej, nota, tot = sum(nums[:num_cands]), nums[-3], nums[-4], nums[-2]
                     if sum(cands) + nota == tot and tot > 0:
                         return cands + [tv, rej, nota, tot, nums[-1]]
     return None
+
+
+def _repair_strip_row(
+    strip_png: Path,
+    num_cands: int,
+    has_five_tail: bool,
+    rec: ggr._RecLatinONNX,
+    ocr: RapidOCR,
+) -> list[int] | None:
+    """Re-crop columns on a failing row PNG strip with Otsu/padding variants until Gate-1 row sum matches."""
+    bgr = cv2.imread(str(strip_png))
+    if bgr is None or bgr.size == 0:
+        return None
+    return _repair_strip_arr(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), num_cands, has_five_tail, rec, ocr)
+
+
+def _recover_missing_serial_rows(
+    pdf_path: Path,
+    cand_names: list[str],
+    booths: list[BoothVoteRow],
+    ocr: RapidOCR,
+    rec: ggr._RecLatinONNX,
+) -> list[BoothVoteRow]:
+    """Recover thin booth rows missed by _detect_anchor_bands when integer serials have a small gap."""
+    int_serials = {int(b.serial_no) for b in booths if str(b.serial_no).isdigit()}
+    if not int_serials:
+        return booths
+    missing = sorted(set(range(1, max(int_serials) + 1)) - int_serials)
+    if not (0 < len(missing) <= 20):
+        return booths
+
+    doc = pdfium.PdfDocument(str(pdf_path))
+    rot_deg = ggr._detect_rotation_smart(ocr, doc[0])
+    page_order = [len(doc) - 1] + ([len(doc) - 2] if len(doc) >= 2 else [])
+    remaining = list(missing)
+    recovered: list[BoothVoteRow] = []
+
+    for page_idx in page_order:
+        if not remaining:
+            break
+        pil_img = doc[page_idx].render(scale=3.0).to_pil().convert("RGB")
+        if rot_deg:
+            pil_img = pil_img.rotate(rot_deg, expand=True)
+        arr = ggr._deskew_rgb(np.array(pil_img))
+        ys, xs, _ = ggr._detect_anchor_bands(arr)
+        nc = len(cand_names)
+        need = nc + 5
+        if len(ys) < 2 or len(xs) - 1 < need:
+            continue
+        ts = (len(xs) - 1) - need
+        g_full = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+        bw_full = cv2.adaptiveThreshold(~g_full, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
+        h_full = cv2.morphologyEx(bw_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (45, 1)))
+        v_full = cv2.morphologyEx(bw_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45)))
+        cln = arr.copy()
+        cln[(h_full > 0) | (v_full > 0)] = 255
+
+        for r in range(2, len(ys) - 1):
+            if not remaining:
+                break
+            band_h = ys[r + 1] - ys[r]
+            if not (30 < band_h <= 350):
+                continue
+            band_g = cv2.cvtColor(arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 4), xs[0] : xs[-1]], cv2.COLOR_RGB2GRAY)
+            _, bw = cv2.threshold(band_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            hl = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (60, 1)))
+            proj = (hl > 0).mean(axis=1)
+            sub_ys: list[int] = []
+            in_run, start = False, 0
+            for i, v in enumerate(proj):
+                if v > 0.25 and not in_run:
+                    in_run, start = True, i
+                elif v <= 0.25 and in_run:
+                    in_run = False
+                    sub_ys.append(max(0, ys[r] - 2) + (start + i - 1) // 2)
+            if in_run:
+                sub_ys.append(max(0, ys[r] - 2) + (start + len(proj) - 1) // 2)
+            if len(sub_ys) < 3:
+                continue
+            for si in range(len(sub_ys) - 1):
+                if not remaining:
+                    break
+                y0, y1 = sub_ys[si], sub_ys[si + 1]
+                if not (12 <= y1 - y0 <= 40):
+                    continue
+                row_rgb = arr[max(0, y0 - 2) : min(arr.shape[0], y1 + 2), :]
+                nums = _read_summary_row_nums(row_rgb, cln, y0, y1, xs, ts, need, ocr, rec)
+                if sum(nums[:nc]) != nums[-5] and nums[-5] + nums[-4] + nums[-3] == nums[-2] and nums[-5] > 0:
+                    diff = nums[-5] - sum(nums[:nc])
+                    batch_crops = []
+                    for ci in range(nc):
+                        raw_c = arr[max(0, y0 + 1) : min(arr.shape[0], y1 - 1), xs[ts + ci] + 2 : xs[ts + ci + 1] - 2]
+                        if raw_c.size == 0:
+                            batch_crops.append(None)
+                        else:
+                            up = cv2.resize(cv2.cvtColor(raw_c, cv2.COLOR_RGB2GRAY), None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+                            batch_crops.append(cv2.copyMakeBorder(up, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255))
+                    rec_reads = [int(re.sub(r"\D", "", t) or "0") for t in rec.recognize_batch(batch_crops)]
+                    for ci in range(nc):
+                        if nums[ci] + diff >= 0 and rec_reads[ci] == nums[ci] + diff:
+                            nums[ci] = rec_reads[ci]
+                            break
+                if sum(nums[:nc]) == nums[-5] and nums[-5] + nums[-4] + nums[-3] == nums[-2] and nums[-5] > 0:
+                    fixed = nums
+                else:
+                    fixed = _repair_strip_arr(row_rgb, nc, True, rec, ocr)
+                if fixed is None:
+                    continue
+                sr = str(remaining.pop(0))
+                recovered.append(
+                    BoothVoteRow(
+                        serial_no=sr,
+                        polling_station=sr,
+                        candidate_votes=dict(zip(cand_names, fixed[: len(cand_names)])),
+                        total_valid_votes=fixed[-5],
+                        rejected_votes=fixed[-4],
+                        nota=fixed[-3],
+                        total_votes=fixed[-2],
+                        tendered_votes=fixed[-1],
+                    )
+                )
+
+    if not recovered:
+        return booths
+    merged = booths + recovered
+    merged.sort(key=lambda b: (0, int(b.serial_no)) if str(b.serial_no).isdigit() else (1, str(b.serial_no)))
+    return merged
 
 
 def _extract_last_page_summaries(
@@ -286,7 +438,8 @@ def _extract_last_page_summaries(
                     for ci in range(need_cols):
                         if nums[ci] != expected_evm[ci]:
                             raw_c = clean[max(0, ys[r] + 1) : min(clean.shape[0], ys[r + 1] - 1), max(0, xs[tail_start + ci] - 2) : min(clean.shape[1], xs[tail_start + ci + 1] + 4)]
-                            if _reread_cell_matches(raw_c, expected_evm[ci], ocr, rec):
+                            raw_strip = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 10), max(0, xs[tail_start + ci] + 2) : min(arr.shape[1], xs[tail_start + ci + 1] - 2)]
+                            if _reread_cell_matches(raw_c, expected_evm[ci], ocr, rec, raw_strip=raw_strip):
                                 nums[ci] = expected_evm[ci]
 
                 rot_summaries[label] = SummaryVoteRow(
@@ -328,7 +481,8 @@ def _extract_last_page_summaries(
                             continue
                         cln, y0, y1, rxs, ts, rnums, r_res = rot_meta[fix_lbl]
                         raw_c = cln[max(0, y0 + 1) : min(cln.shape[0], y1 - 1), max(0, rxs[ts + ci] - 2) : min(cln.shape[1], rxs[ts + ci + 1] + 4)]
-                        if _reread_cell_matches(raw_c, target_val, ocr, rec):
+                        raw_strip = arr[max(0, y0 - 2) : min(arr.shape[0], y1 + 10), max(0, rxs[ts + ci] + 2) : min(arr.shape[1], rxs[ts + ci + 1] - 2)]
+                        if _reread_cell_matches(raw_c, target_val, ocr, rec, raw_strip=raw_strip):
                             rnums[ci] = target_val
                             rot_summaries[fix_lbl] = SummaryVoteRow(
                                 label=fix_lbl,
@@ -428,6 +582,7 @@ def _process_partial_stem(
 
     pdf_path = work_dir / f"{stem}.pdf"
     ggr._download_pdf(url, pdf_path)
+    booths = _recover_missing_serial_rows(pdf_path, cand_names, booths, ocr, rec)
     summaries = _extract_last_page_summaries(pdf_path, cand_names, booths, ocr, rec)
 
     parsed = Form20Constituency(f"{stem}.pdf", "UNKNOWN", None, cand_names, booths, summaries)
