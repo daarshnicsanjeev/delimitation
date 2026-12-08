@@ -207,7 +207,57 @@ def _repair_strip_arr(
                     tv, rej, nota, tot = sum(nums[:num_cands]), nums[-3], nums[-4], nums[-2]
                     if sum(cands) + nota == tot and tot > 0:
                         return cands + [tv, rej, nota, tot, nums[-1]]
+
+    # Fallback: full-row RapidOCR + constraint-guided single-cell diff re-read
+    if has_five_tail:
+        nums = _read_summary_row_nums(arr, clean, 0, arr.shape[0], xs, start_c, min_cols, ocr, rec)
+        tv, rej, nota, tot, tend = nums[-5:]
+        if tv + rej + nota == tot and tv > 0:
+            cands = nums[:num_cands]
+            if sum(cands) != tv:
+                diff = tv - sum(cands)
+                for ci in range(num_cands):
+                    cand_v = cands[ci] + diff
+                    if cand_v < 0:
+                        continue
+                    raw_c = clean[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
+                    if _reread_cell_matches(raw_c, cand_v, ocr, rec):
+                        cands[ci] = cand_v
+                        break
+            if sum(cands) == tv:
+                return cands + [tv, rej, nota, tot, tend]
     return None
+
+
+def _is_non_booth_strip(strip_png: Path, ocr: RapidOCR) -> bool:
+    """Return True when a bad-row strip is a summary row, column-number header (1..N), or banner."""
+    bgr = cv2.imread(str(strip_png))
+    if bgr is None or bgr.size == 0:
+        return False
+    res, _ = ocr(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    txts = [str(t).strip() for _, t, _ in (res or [])]
+    joined = " ".join(txts).lower()
+    if _classify_summary_strict(joined):
+        return True
+    if any(
+        kw in joined
+        for kw in (
+            "electors",
+            "assembly segment",
+            "assembly constituency",
+            "returning officer",
+            "annexure",
+            "form 20",
+            "votes recorded",
+            "postal ballot",
+            "polling stations",
+        )
+    ):
+        return True
+    ints = [int(t) for t in txts if t.isdigit()]
+    if len(ints) >= 5 and ints[:5] == [1, 2, 3, 4, 5]:
+        return True
+    return len(ints) < 3
 
 
 def _repair_strip_row(
@@ -537,6 +587,8 @@ def _process_partial_stem(
         try:
             png_local = Path(api.hf_hub_download(HF_REPO_ID, png_repo, repo_type="dataset"))
         except Exception:  # noqa: BLE001
+            continue
+        if _is_non_booth_strip(png_local, ocr):
             continue
         fixed = _repair_strip_row(png_local, len(cand_names), True, rec, ocr)
         if fixed is None:
