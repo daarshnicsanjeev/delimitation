@@ -44,11 +44,11 @@ MAX_PDF_SECONDS = 300
 
 def _classify_summary_strict(lead: str) -> str:
     low = " ".join(lead.lower().split())
-    if any(bad in low for bad in ("sr.", "sr no", "sl.", "sl no", "serial", "candidate", "noofvalid", "castinfavour")):
+    if any(bad in low for bad in ("sr.", "sr no", "sl.", "sl no", "serial", "sorial", "candidate", "noofvalid", "castinfavour")):
         return ""
     if "polled" in low or "votes polled" in low or "grand total" in low or "final total" in low:
         return "Total Votes Polled"
-    if "evm" in low or "polling station" in low or "recordedat" in low or "recorded at" in low:
+    if "evm" in low or (("polling station" in low or "recordedat" in low or "recorded at" in low) and ("total" in low or "recorded" in low)):
         return "Total EVM Votes"
     if "postal" in low or "recorded on" in low or "ballot" in low:
         return "Total Postal Ballot Votes"
@@ -411,10 +411,11 @@ def _extract_last_page_summaries(
     ]
 
     xs_ref: list[int] | None = None
+    all_meta: dict[str, tuple[np.ndarray, np.ndarray, int, int, list[int], int, list[int]]] = {}
 
     page_order = [len(doc) - 1] + ([len(doc) - 2] if len(doc) >= 2 else [])
     for page_idx in page_order:
-        if "Total EVM Votes" in summaries or "Total Votes Polled" in summaries:
+        if "Total EVM Votes" in summaries:
             break
         row_meta: dict[str, tuple[np.ndarray, int, int, list[int], int, list[int]]] = {}
         for try_rot in (rot_deg, (rot_deg + 180) % 360, (rot_deg + 90) % 360, (rot_deg + 270) % 360):
@@ -426,24 +427,10 @@ def _extract_last_page_summaries(
             if len(ys) < 2:
                 continue
 
-            # Prefer page's own xs_raw when it already has >= num_cands + 5 cols; otherwise align to xs_ref
-            cand_xs_list = []
-            if len(xs_raw) - 1 >= num_cands + 5:
-                cand_xs_list.append(xs_raw)
-            else:
-                if xs_ref is None:
-                    p0_img = doc[0].render(scale=3.0).to_pil().convert("RGB")
-                    if rot_deg:
-                        p0_img = p0_img.rotate(rot_deg, expand=True)
-                    _ys0, xs_ref, _ = ggr._detect_anchor_bands(ggr._deskew_rgb(np.array(p0_img)))
-                if len(xs_ref) - 1 >= num_cands + 5:
-                    aligned = ggr._align_xs_affine(xs_raw, xs_ref)
-                    if len(aligned) - 1 >= num_cands + 5 and aligned != xs_raw:
-                        cand_xs_list.append(aligned)
-            if not cand_xs_list:
+            # Prefer page's own xs_raw when it already has >= num_cands + 5 cols
+            if len(xs_raw) - 1 < num_cands + 5:
                 continue
-
-            xs = cand_xs_list[0]
+            xs = xs_raw
             clean = arr.copy()
             clean[grid_erase > 0] = 255
             ncols = len(xs) - 1
@@ -454,7 +441,7 @@ def _extract_last_page_summaries(
             rot_meta: dict[str, tuple[np.ndarray, int, int, list[int], int, list[int], list]] = {}
 
             for r in range(max(0, len(ys) - 9), len(ys) - 1):
-                if ys[r + 1] - ys[r] > 350:
+                if ys[r + 1] - ys[r] > 600:
                     continue
                 strip_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), max(0, xs[0] - 2) : min(arr.shape[1], xs[max(1, base_tail)] + 4)]
                 if strip_rgb.size == 0:
@@ -464,7 +451,7 @@ def _extract_last_page_summaries(
                 label = _classify_summary_strict(lead)
                 if not label:
                     continue
-                if label == "Total EVM Votes" and "Total EVM Votes" in rot_summaries:
+                if label == "Total EVM Votes" and "Total EVM Votes" in rot_summaries and rot_summaries["Total EVM Votes"].total_valid_votes == booth_tv:
                     continue
 
                 row_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), :]
@@ -519,36 +506,71 @@ def _extract_last_page_summaries(
                         )
                         rot_meta[lbl] = (cln, y0, y1, rxs, new_ts, new_nums, r_res)
 
-            if "Total EVM Votes" in rot_meta and "Total Postal Ballot Votes" in rot_meta and "Total Votes Polled" in rot_meta:
-                for ci in range(need_cols):
-                    evm_v = rot_meta["Total EVM Votes"][5][ci]
-                    post_v = rot_meta["Total Postal Ballot Votes"][5][ci]
-                    poll_v = rot_meta["Total Votes Polled"][5][ci]
-                    if evm_v + post_v == poll_v:
-                        continue
-                    for fix_lbl, target_val in (("Total Postal Ballot Votes", poll_v - evm_v), ("Total Votes Polled", evm_v + post_v)):
-                        if target_val < 0:
-                            continue
-                        cln, y0, y1, rxs, ts, rnums, r_res = rot_meta[fix_lbl]
-                        raw_c = cln[max(0, y0 + 1) : min(cln.shape[0], y1 - 1), max(0, rxs[ts + ci] - 2) : min(cln.shape[1], rxs[ts + ci + 1] + 4)]
-                        raw_strip = arr[max(0, y0 - 2) : min(arr.shape[0], y1 + 10), max(0, rxs[ts + ci] + 2) : min(arr.shape[1], rxs[ts + ci + 1] - 2)]
-                        if _reread_cell_matches(raw_c, target_val, ocr, rec, raw_strip=raw_strip):
-                            rnums[ci] = target_val
-                            rot_summaries[fix_lbl] = SummaryVoteRow(
-                                label=fix_lbl,
-                                candidate_votes=dict(zip(cand_names, rnums[:num_cands])),
-                                total_valid_votes=rnums[-5],
-                                rejected_votes=rnums[-4],
-                                nota=rnums[-3],
-                                total_votes=rnums[-2],
-                                tendered_votes=rnums[-1],
-                            )
-                            break
-
-            summaries.update(rot_summaries)
+            for k, v in rot_summaries.items():
+                if k not in summaries or (k == "Total EVM Votes" and v.total_valid_votes == booth_tv) or (summaries[k].total_valid_votes == 0 and v.total_valid_votes > 0):
+                    summaries[k] = v
+                    if k in rot_meta:
+                        cln, y0, y1, rxs, ts, rnums, _ = rot_meta[k]
+                        all_meta[k] = (arr, cln, y0, y1, rxs, ts, rnums)
             evm_ok = "Total EVM Votes" in rot_summaries and rot_summaries["Total EVM Votes"].total_valid_votes == booth_tv
-            if evm_ok or (len(rot_summaries) >= 2 and "Total EVM Votes" in rot_summaries):
+            if evm_ok or (len(rot_summaries) >= 2 and "Total EVM Votes" in rot_summaries) or (page_idx == len(doc) - 1 and "Total Votes Polled" in rot_summaries and rot_summaries["Total Votes Polled"].total_valid_votes > 0):
                 break
+
+    if "Total EVM Votes" in all_meta and "Total Postal Ballot Votes" in all_meta and "Total Votes Polled" in all_meta:
+        need_cols = num_cands + 5
+        evm_vals = all_meta["Total EVM Votes"][6]
+        post_vals = all_meta["Total Postal Ballot Votes"][6]
+        poll_vals = all_meta["Total Votes Polled"][6]
+        cur_hits = sum(1 for ci in range(num_cands) if evm_vals[ci] + post_vals[ci] == poll_vals[ci])
+        if cur_hits < max(1, num_cands // 2):
+            for sh in (-1, 1):
+                p_arr, p_cln, py0, py1, prxs, pts, _ = all_meta["Total Postal Ballot Votes"]
+                l_arr, l_cln, ly0, ly1, lrxs, lts, _ = all_meta["Total Votes Polled"]
+                if pts + sh < 1 or pts + sh + need_cols > len(prxs) - 1 or lts + sh < 1 or lts + sh + need_cols > len(lrxs) - 1:
+                    continue
+                sh_post = _read_summary_row_nums(p_arr[max(0, py0 - 2) : min(p_arr.shape[0], py1 + 2), :], p_cln, py0, py1, prxs, pts + sh, need_cols, ocr, rec)
+                sh_poll = _read_summary_row_nums(l_arr[max(0, ly0 - 2) : min(l_arr.shape[0], ly1 + 2), :], l_cln, ly0, ly1, lrxs, lts + sh, need_cols, ocr, rec)
+                sh_hits = sum(1 for ci in range(num_cands) if evm_vals[ci] + sh_post[ci] == sh_poll[ci])
+                if sh_hits > cur_hits:
+                    cur_hits = sh_hits
+                    all_meta["Total Postal Ballot Votes"] = (p_arr, p_cln, py0, py1, prxs, pts + sh, sh_post)
+                    all_meta["Total Votes Polled"] = (l_arr, l_cln, ly0, ly1, lrxs, lts + sh, sh_poll)
+                    for lbl, rnums in (("Total Postal Ballot Votes", sh_post), ("Total Votes Polled", sh_poll)):
+                        summaries[lbl] = SummaryVoteRow(
+                            label=lbl,
+                            candidate_votes=dict(zip(cand_names, rnums[:num_cands])),
+                            total_valid_votes=rnums[-5],
+                            rejected_votes=rnums[-4],
+                            nota=rnums[-3],
+                            total_votes=rnums[-2],
+                            tendered_votes=rnums[-1],
+                        )
+                    break
+
+        for ci in range(need_cols):
+            evm_v = all_meta["Total EVM Votes"][6][ci]
+            post_v = all_meta["Total Postal Ballot Votes"][6][ci]
+            poll_v = all_meta["Total Votes Polled"][6][ci]
+            if evm_v + post_v == poll_v:
+                continue
+            for fix_lbl, target_val in (("Total Postal Ballot Votes", poll_v - evm_v), ("Total Votes Polled", evm_v + post_v)):
+                if target_val < 0:
+                    continue
+                p_arr, cln, y0, y1, rxs, ts, rnums = all_meta[fix_lbl]
+                raw_c = cln[max(0, y0 + 1) : min(cln.shape[0], y1 - 1), max(0, rxs[ts + ci] - 2) : min(cln.shape[1], rxs[ts + ci + 1] + 4)]
+                raw_strip = p_arr[max(0, y0 - 2) : min(p_arr.shape[0], y1 + 10), max(0, rxs[ts + ci] + 2) : min(p_arr.shape[1], rxs[ts + ci + 1] - 2)]
+                if _reread_cell_matches(raw_c, target_val, ocr, rec, raw_strip=raw_strip):
+                    rnums[ci] = target_val
+                    summaries[fix_lbl] = SummaryVoteRow(
+                        label=fix_lbl,
+                        candidate_votes=dict(zip(cand_names, rnums[:num_cands])),
+                        total_valid_votes=rnums[-5],
+                        rejected_votes=rnums[-4],
+                        nota=rnums[-3],
+                        total_votes=rnums[-2],
+                        tendered_votes=rnums[-1],
+                    )
+                    break
     return summaries
 
 
