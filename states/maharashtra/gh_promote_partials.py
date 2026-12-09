@@ -354,7 +354,11 @@ def _is_non_booth_strip(strip_png: Path, ocr: RapidOCR) -> bool:
         )
     ):
         return True
+    if re.search(r"round\s*\d+|totdot|total\s*of", joined):
+        return True
     ints = [int(t) for t in txts if t.isdigit()]
+    if any(v > 3000 for v in ints):
+        return True
     if any(ints[i : i + 5] == list(range(ints[i], ints[i] + 5)) and 1 <= ints[i] <= 6 for i in range(max(0, len(ints) - 4))):
         return True
     return len(ints) < 3
