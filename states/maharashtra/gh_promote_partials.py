@@ -202,11 +202,15 @@ def _repair_strip_arr(
         return None
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
     bw = cv2.adaptiveThreshold(~gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(12, arr.shape[0] // 2)))
-    v_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_kernel)
-    xs = ggr._peaks_from_1d(np.mean(v_mask > 0, axis=0), thresh=0.25, min_dist=10)
     expected_tail = 5 if has_five_tail else 4
     min_cols = num_cands + expected_tail
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(14, int(arr.shape[0] * 0.72))))
+    v_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_kernel)
+    xs = ggr._peaks_from_1d(np.mean(v_mask > 0, axis=0), thresh=0.45, min_dist=10)
+    if len(xs) - 1 < min_cols:
+        v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(12, arr.shape[0] // 2)))
+        v_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_kernel)
+        xs = ggr._peaks_from_1d(np.mean(v_mask > 0, axis=0), thresh=0.25, min_dist=10)
     if len(xs) - 1 < min_cols:
         return None
 
@@ -234,7 +238,7 @@ def _repair_strip_arr(
                     continue
                 if use_otsu:
                     _, g = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                up = cv2.resize(g, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+                up = cv2.resize(g, None, fx=3.0 if arr.shape[0] < 36 else 2.5, fy=3.0 if arr.shape[0] < 36 else 2.5, interpolation=cv2.INTER_CUBIC)
                 crops.append(cv2.copyMakeBorder(up, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255))
             texts = rec.recognize_batch(crops)
             nums = [int(re.sub(r"\D", "", t) or "0") for t in texts]
@@ -249,24 +253,27 @@ def _repair_strip_arr(
                     if sum(cands) + nota == tot and tot > 0:
                         return cands + [tv, rej, nota, tot, nums[-1]]
 
-    # Fallback: full-row RapidOCR + constraint-guided single-cell diff re-read
+    # Fallback: full-row RapidOCR (including -1 shift for missing right border) + single-cell diff re-read
     if has_five_tail:
-        nums = _read_summary_row_nums(arr, clean, 0, arr.shape[0], xs, start_c, min_cols, ocr, rec)
-        tv, rej, nota, tot, tend = nums[-5:]
-        if tv + rej + nota == tot and tv > 0:
-            cands = nums[:num_cands]
-            if sum(cands) != tv:
-                diff = tv - sum(cands)
-                for ci in range(num_cands):
-                    cand_v = cands[ci] + diff
-                    if cand_v < 0:
-                        continue
-                    raw_c = clean[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
-                    if _reread_cell_matches(raw_c, cand_v, ocr, rec):
-                        cands[ci] = cand_v
-                        break
-            if sum(cands) == tv:
-                return cands + [tv, rej, nota, tot, tend]
+        row_res, _ = ocr(arr)
+        for sc_try in ([start_c, start_c - 1] if start_c >= 1 else [start_c]):
+            nums = _read_summary_row_nums(arr, clean, 0, arr.shape[0], xs, sc_try, min_cols, ocr, rec, row_res=row_res)
+            tv, rej, nota, tot, tend = nums[-5:]
+            if tv + rej + nota == tot and tv > 0:
+                cands = nums[:num_cands]
+                if sum(cands) != tv:
+                    diff = tv - sum(cands)
+                    for ci in range(num_cands):
+                        cand_v = cands[ci] + diff
+                        if cand_v < 0:
+                            continue
+                        raw_c = clean[:, max(0, xs[sc_try + ci] + 2) : max(0, xs[sc_try + ci + 1] - 2)]
+                        raw_s = arr[:, max(0, xs[sc_try + ci] + 2) : max(0, xs[sc_try + ci + 1] - 2)]
+                        if _reread_cell_matches(raw_c, cand_v, ocr, rec, raw_strip=raw_s):
+                            cands[ci] = cand_v
+                            break
+                if sum(cands) == tv:
+                    return cands + [tv, rej, nota, tot, tend]
     return None
 
 
