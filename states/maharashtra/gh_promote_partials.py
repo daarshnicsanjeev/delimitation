@@ -431,9 +431,12 @@ def _recover_missing_serial_rows(
 
     doc = pdfium.PdfDocument(str(pdf_path))
     rot_deg = ggr._detect_rotation_smart(ocr, doc[0])
-    page_order = [len(doc) - 1] + ([len(doc) - 2] if len(doc) >= 2 else [])
+    page_order = [len(doc) - 1] + ([len(doc) - 2] if len(doc) >= 2 else []) + ([len(doc) - 3] if len(doc) >= 3 else [])
     remaining = list(missing)
     recovered: list[BoothVoteRow] = []
+    nc = len(cand_names)
+    need = nc + 5
+    xs_ref: list[int] | None = None
 
     for page_idx in page_order:
         if not remaining:
@@ -443,8 +446,18 @@ def _recover_missing_serial_rows(
             pil_img = pil_img.rotate(rot_deg, expand=True)
         arr = ggr._deskew_rgb(np.array(pil_img))
         ys, xs, _ = ggr._detect_anchor_bands(arr)
-        nc = len(cand_names)
-        need = nc + 5
+        if len(xs) - 1 >= need:
+            xs_ref = xs
+        elif xs_ref is not None:
+            xs = xs_ref
+        else:
+            p0_img = doc[0].render(scale=3.0).to_pil().convert("RGB")
+            if rot_deg:
+                p0_img = p0_img.rotate(rot_deg, expand=True)
+            _, p0_xs, _ = ggr._detect_anchor_bands(ggr._deskew_rgb(np.array(p0_img)))
+            if len(p0_xs) - 1 >= need:
+                xs_ref = p0_xs
+                xs = xs_ref
         if len(ys) < 2 or len(xs) - 1 < need:
             continue
         ts = (len(xs) - 1) - need
@@ -475,14 +488,20 @@ def _recover_missing_serial_rows(
                     sub_ys.append(max(0, ys[r] - 2) + (start + i - 1) // 2)
             if in_run:
                 sub_ys.append(max(0, ys[r] - 2) + (start + len(proj) - 1) // 2)
-            if len(sub_ys) < 3:
-                continue
-            for si in range(len(sub_ys) - 1):
+            cand_pairs: list[tuple[int, int, str | None]] = []
+            if len(sub_ys) >= 3:
+                for si in range(len(sub_ys) - 1):
+                    y0, y1 = sub_ys[si], sub_ys[si + 1]
+                    if 12 <= y1 - y0 <= 40:
+                        cand_pairs.append((y0, y1, None))
+            elif 20 <= band_h <= 100 and remaining:
+                sr_txt = rec.recognize_batch([ggr._prep_cell_crop(cln[ys[r] : ys[r + 1], xs[0] : xs[1]])])[0]
+                sr_d = re.sub(r"\D", "", sr_txt)
+                if sr_d and int(sr_d) in remaining:
+                    cand_pairs.append((ys[r], ys[r + 1], sr_d))
+            for y0, y1, forced_sr in cand_pairs:
                 if not remaining:
                     break
-                y0, y1 = sub_ys[si], sub_ys[si + 1]
-                if not (12 <= y1 - y0 <= 40):
-                    continue
                 row_rgb = arr[max(0, y0 - 2) : min(arr.shape[0], y1 + 2), :]
                 nums = _read_summary_row_nums(row_rgb, cln, y0, y1, xs, ts, need, ocr, rec)
                 if sum(nums[:nc]) != nums[-5] and nums[-5] + nums[-4] + nums[-3] == nums[-2] and nums[-5] > 0:
@@ -506,7 +525,11 @@ def _recover_missing_serial_rows(
                     fixed = _repair_strip_arr(row_rgb, nc, True, rec, ocr)
                 if fixed is None:
                     continue
-                sr = str(remaining.pop(0))
+                if forced_sr is not None and int(forced_sr) in remaining:
+                    remaining.remove(int(forced_sr))
+                    sr = forced_sr
+                else:
+                    sr = str(remaining.pop(0))
                 recovered.append(
                     BoothVoteRow(
                         serial_no=sr,
@@ -592,50 +615,115 @@ def _extract_last_page_summaries(
                 label = _classify_summary_strict(lead)
                 if not label:
                     continue
-                if label == "Total EVM Votes" and "Total EVM Votes" in rot_summaries and rot_summaries["Total EVM Votes"].total_valid_votes == booth_tv:
-                    continue
 
                 row_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), :]
                 row_res, _ = ocr(row_rgb)
-                tail_start = base_tail + page_shift
-                nums = _read_summary_row_nums(row_rgb, clean, ys[r], ys[r + 1], xs, tail_start, need_cols, ocr, rec, row_res=row_res)
 
-                if label == "Total EVM Votes":
-                    best_hits = sum(1 for a, b in zip(nums, expected_evm) if a == b)
-                    for sh in (-1, 1):
-                        cand_ts = base_tail + sh
-                        if cand_ts < 1 or cand_ts + need_cols > ncols:
-                            continue
-                        cand_nums = _read_summary_row_nums(row_rgb, clean, ys[r], ys[r + 1], xs, cand_ts, need_cols, ocr, rec, row_res=row_res)
-                        hits = sum(1 for a, b in zip(cand_nums, expected_evm) if a == b)
-                        if hits > best_hits:
-                            best_hits = hits
-                            page_shift = sh
-                            tail_start = cand_ts
-                            nums = cand_nums
-                    if nums[-5] != expected_evm[-5] and nums[-5] == expected_evm[-3]:
-                        nota_first = _detect_nota_first_tail(arr, ys, xs, tail_start, num_cands, ocr)
-                        if nota_first:
-                            nums = _normalize_tail_nums(nums, num_cands, True)
-                    for ci in range(need_cols):
-                        if nums[ci] != expected_evm[ci]:
-                            raw_c = clean[max(0, ys[r] + 1) : min(clean.shape[0], ys[r + 1] - 1), max(0, xs[tail_start + ci] - 2) : min(clean.shape[1], xs[tail_start + ci + 1] + 4)]
-                            raw_strip = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 10), max(0, xs[tail_start + ci] + 2) : min(arr.shape[1], xs[tail_start + ci + 1] - 2)]
-                            if _reread_cell_matches(raw_c, expected_evm[ci], ocr, rec, raw_strip=raw_strip):
-                                nums[ci] = expected_evm[ci]
-                elif nota_first:
-                    nums = _normalize_tail_nums(nums, num_cands, True)
+                # Split stacked multi-row summary bands (e.g. Polled/EVM/Postal in one box)
+                # or wrapped 2-line summary bands (e.g. "Total of Votes Recorded at Polling" / "Stations.")
+                sub_items: list[tuple[str, int, int, list]] = []
+                if s_res and (ys[r + 1] - ys[r]) >= 50:
+                    s_boxes = sorted(
+                        [(sum(float(p[1]) for p in b) / 4.0, str(t)) for b, t, _ in s_res],
+                        key=lambda x: x[0],
+                    )
+                    clusters: list[list[tuple[float, str]]] = []
+                    for yc, txt in s_boxes:
+                        if not clusters or yc - clusters[-1][-1][0] > 14.0:
+                            clusters.append([(yc, txt)])
+                        else:
+                            clusters[-1].append((yc, txt))
+                    labeled_clusters = [
+                        (sum(y for y, _ in cl) / len(cl), _classify_summary_strict(" ".join(t for _, t in cl)))
+                        for cl in clusters
+                    ]
+                    labeled_clusters = [(cy, lbl) for cy, lbl in labeled_clusters if lbl]
+                    if len(labeled_clusters) >= 2:
+                        y_off = max(0, ys[r] - 2)
+                        for idx_c, (cy, sub_lbl) in enumerate(labeled_clusters):
+                            lo = 0.0 if idx_c == 0 else (labeled_clusters[idx_c - 1][0] + cy) / 2.0
+                            hi = float(row_rgb.shape[0]) if idx_c == len(labeled_clusters) - 1 else (cy + labeled_clusters[idx_c + 1][0]) / 2.0
+                            sub_y0 = max(ys[r], int(y_off + lo))
+                            sub_y1 = min(ys[r + 1], int(y_off + hi))
+                            if sub_y1 - sub_y0 < 12:
+                                continue
+                            sub_res = [
+                                item for item in (row_res or [])
+                                if lo <= (sum(float(p[1]) for p in item[0]) / 4.0) <= hi
+                            ]
+                            sub_items.append((sub_lbl, sub_y0, sub_y1, sub_res))
 
-                rot_summaries[label] = SummaryVoteRow(
-                    label=label,
-                    candidate_votes=dict(zip(cand_names, nums[:num_cands])),
-                    total_valid_votes=nums[-5],
-                    rejected_votes=nums[-4],
-                    nota=nums[-3],
-                    total_votes=nums[-2],
-                    tendered_votes=nums[-1],
-                )
-                rot_meta[label] = (clean, ys[r], ys[r + 1], xs, tail_start, list(nums), row_res)
+                if not sub_items:
+                    num_y0, num_y1 = ys[r], ys[r + 1]
+                    if num_y1 - num_y0 >= 55:
+                        g_band = cv2.cvtColor(clean[num_y0:num_y1, xs[0] : xs[-1]], cv2.COLOR_RGB2GRAY)
+                        ink = (g_band < 190).mean(axis=1)
+                        spans: list[tuple[int, int]] = []
+                        in_sp, s_idx = False, 0
+                        for idx_i, val in enumerate(ink):
+                            if val > 0.002 and not in_sp:
+                                in_sp, s_idx = True, idx_i
+                            elif val <= 0.002 and in_sp:
+                                if idx_i - s_idx >= 5:
+                                    spans.append((s_idx, idx_i))
+                                in_sp = False
+                        if in_sp and len(ink) - s_idx >= 5:
+                            spans.append((s_idx, len(ink)))
+                        merged_sp: list[tuple[int, int]] = []
+                        for a, b in spans:
+                            if merged_sp and a - merged_sp[-1][1] <= 2:
+                                merged_sp[-1] = (merged_sp[-1][0], b)
+                            else:
+                                merged_sp.append((a, b))
+                        if merged_sp:
+                            sy0 = max(num_y0, num_y0 + merged_sp[-1][0] - 2)
+                            sy1 = min(num_y1, num_y0 + merged_sp[-1][1] + 2)
+                            if sy1 - sy0 >= 18 and (sy1 - sy0) <= (num_y1 - num_y0) - 12:
+                                num_y0, num_y1 = sy0, sy1
+                    sub_items.append((label, num_y0, num_y1, row_res or []))
+
+                for label, sub_y0, sub_y1, sub_row_res in sub_items:
+                    if label == "Total EVM Votes" and "Total EVM Votes" in rot_summaries and rot_summaries["Total EVM Votes"].total_valid_votes == booth_tv:
+                        continue
+                    tail_start = base_tail + page_shift
+                    nums = _read_summary_row_nums(row_rgb, clean, sub_y0, sub_y1, xs, tail_start, need_cols, ocr, rec, row_res=sub_row_res)
+
+                    if label == "Total EVM Votes":
+                        best_hits = sum(1 for a, b in zip(nums, expected_evm) if a == b)
+                        for sh in (-1, 1):
+                            cand_ts = base_tail + sh
+                            if cand_ts < 1 or cand_ts + need_cols > ncols:
+                                continue
+                            cand_nums = _read_summary_row_nums(row_rgb, clean, sub_y0, sub_y1, xs, cand_ts, need_cols, ocr, rec, row_res=sub_row_res)
+                            hits = sum(1 for a, b in zip(cand_nums, expected_evm) if a == b)
+                            if hits > best_hits:
+                                best_hits = hits
+                                page_shift = sh
+                                tail_start = cand_ts
+                                nums = cand_nums
+                        if nums[-5] != expected_evm[-5] and nums[-5] == expected_evm[-3]:
+                            nota_first = _detect_nota_first_tail(arr, ys, xs, tail_start, num_cands, ocr)
+                            if nota_first:
+                                nums = _normalize_tail_nums(nums, num_cands, True)
+                        for ci in range(need_cols):
+                            if nums[ci] != expected_evm[ci]:
+                                raw_c = clean[max(0, sub_y0 + 1) : min(clean.shape[0], sub_y1 - 1), max(0, xs[tail_start + ci] - 2) : min(clean.shape[1], xs[tail_start + ci + 1] + 4)]
+                                raw_strip = arr[max(0, sub_y0 - 2) : min(arr.shape[0], sub_y1 + 10), max(0, xs[tail_start + ci] + 2) : min(arr.shape[1], xs[tail_start + ci + 1] - 2)]
+                                if _reread_cell_matches(raw_c, expected_evm[ci], ocr, rec, raw_strip=raw_strip):
+                                    nums[ci] = expected_evm[ci]
+                    elif nota_first:
+                        nums = _normalize_tail_nums(nums, num_cands, True)
+
+                    rot_summaries[label] = SummaryVoteRow(
+                        label=label,
+                        candidate_votes=dict(zip(cand_names, nums[:num_cands])),
+                        total_valid_votes=nums[-5],
+                        rejected_votes=nums[-4],
+                        nota=nums[-3],
+                        total_votes=nums[-2],
+                        tendered_votes=nums[-1],
+                    )
+                    rot_meta[label] = (clean, sub_y0, sub_y1, xs, tail_start, list(nums), sub_row_res)
 
             if page_shift != 0:
                 for lbl, (cln, y0, y1, rxs, old_ts, _old_nums, r_res) in list(rot_meta.items()):
