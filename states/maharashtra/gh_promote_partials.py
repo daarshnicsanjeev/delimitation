@@ -395,7 +395,9 @@ def _is_non_booth_strip(strip_png: Path, ocr: RapidOCR) -> bool:
     if re.search(r"round\s*\d+|totdot|total\s*of", joined):
         return True
     ints = [int(t) for t in txts if t.isdigit()]
-    if any(ints[i : i + 5] == list(range(ints[i], ints[i] + 5)) and 1 <= ints[i] <= 6 for i in range(max(0, len(ints) - 4))):
+    if any(ints[i : i + 4] == list(range(ints[i], ints[i] + 4)) and 1 <= ints[i] <= 25 for i in range(max(0, len(ints) - 3))):
+        return True
+    if bgr.shape[0] <= 32 and len(ints) >= 5 and all(1 <= v <= 35 for v in ints) and sum(1 for a, b in zip(ints, ints[1:]) if b == a + 1) >= 3:
         return True
     return len(ints) < 3
 
@@ -495,10 +497,12 @@ def _recover_missing_serial_rows(
                     if 12 <= y1 - y0 <= 40:
                         cand_pairs.append((y0, y1, None))
             elif 20 <= band_h <= 100 and remaining:
-                sr_txt = rec.recognize_batch([ggr._prep_cell_crop(cln[ys[r] : ys[r + 1], xs[0] : xs[1]])])[0]
-                sr_d = re.sub(r"\D", "", sr_txt)
-                if sr_d and int(sr_d) in remaining:
-                    cand_pairs.append((ys[r], ys[r + 1], sr_d))
+                lead_crops = [ggr._prep_cell_crop(cln[ys[r] : ys[r + 1], xs[c] : xs[c + 1]]) for c in range(min(ts, 3))]
+                for sr_txt in rec.recognize_batch(lead_crops):
+                    sr_d = re.sub(r"\D", "", sr_txt)
+                    if sr_d and int(sr_d) in remaining:
+                        cand_pairs.append((ys[r], ys[r + 1], sr_d))
+                        break
             for y0, y1, forced_sr in cand_pairs:
                 if not remaining:
                     break
