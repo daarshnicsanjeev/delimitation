@@ -250,13 +250,29 @@ def _repair_strip_arr(
                 crops.append(cv2.copyMakeBorder(up, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255))
             texts = rec.recognize_batch(crops)
             nums = [int(re.sub(r"\D", "", t) or "0") for t in texts]
+            sc_cur = start_c
+            # Handle 1-column right-shift when trailing empty/noisy column was not trimmed
+            if len(nums) == min_cols and sc_cur >= 1 and not (texts[-1] or "").strip() and nums[-3] > 0 and nums[-6] + nums[-5] + nums[-4] == nums[-3]:
+                left_cell = clean[:, max(0, xs[sc_cur - 1] + 2) : max(0, xs[sc_cur] - 2)]
+                left_crop = None
+                if left_cell.size > 0:
+                    lg = cv2.cvtColor(left_cell, cv2.COLOR_RGB2GRAY)
+                    if int(np.min(lg)) <= 215:
+                        if use_otsu:
+                            _, lg = cv2.threshold(lg, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                        lup = cv2.resize(lg, None, fx=3.0 if arr.shape[0] < 36 else 2.5, fy=3.0 if arr.shape[0] < 36 else 2.5, interpolation=cv2.INTER_CUBIC)
+                        left_crop = cv2.copyMakeBorder(lup, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+                left_txt = rec.recognize_batch([left_crop])[0]
+                texts = [left_txt] + texts[:-1]
+                nums = [int(re.sub(r"\D", "", t) or "0") for t in texts]
+                sc_cur -= 1
             if len(nums) == min_cols:
                 cands = nums[:num_cands]
                 if has_five_tail:
                     tv, rej, nota, tot, tend = nums[-5:]
                     if sum(cands) == tv and tv + rej + nota == tot and tv > 0:
                         return cands + [tv, rej, nota, tot, tend]
-                    if cands and (xs[start_c + 1] - xs[start_c]) > 200 and sum(cands[1:]) == tv and tv + rej + nota == tot and tv > 0:
+                    if cands and (xs[sc_cur + 1] - xs[sc_cur]) > 200 and sum(cands[1:]) == tv and tv + rej + nota == tot and tv > 0:
                         return [0] + cands[1:] + [tv, rej, nota, tot, tend]
                     if tv + rej + nota == tot and tv > 0 and sum(cands) != tv:
                         diff = tv - sum(cands)
@@ -276,8 +292,8 @@ def _repair_strip_arr(
                             if (ci, cand_v) in tried_cells:
                                 continue
                             tried_cells.add((ci, cand_v))
-                            raw_c = clean[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
-                            raw_s = arr[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
+                            raw_c = clean[:, max(0, xs[sc_cur + ci] + 2) : max(0, xs[sc_cur + ci + 1] - 2)]
+                            raw_s = arr[:, max(0, xs[sc_cur + ci] + 2) : max(0, xs[sc_cur + ci + 1] - 2)]
                             if _reread_cell_matches(raw_c, cand_v, ocr, rec, raw_strip=raw_s):
                                 cands[ci] = cand_v
                                 return cands + [tv, rej, nota, tot, tend]
@@ -285,16 +301,29 @@ def _repair_strip_arr(
                         cs_val = sum(cands)
                         if len(str(tv)) == len(str(cs_val)) and str(tv)[-2:] == str(cs_val)[-2:]:
                             return cands + [cs_val, rej, nota, tot, tend]
-                        tv_c = clean[:, max(0, xs[start_c + num_cands] + 2) : max(0, xs[start_c + num_cands + 1] - 2)]
-                        tv_s = arr[:, max(0, xs[start_c + num_cands] + 2) : max(0, xs[start_c + num_cands + 1] - 2)]
+                        tv_c = clean[:, max(0, xs[sc_cur + num_cands] + 2) : max(0, xs[sc_cur + num_cands + 1] - 2)]
+                        tv_s = arr[:, max(0, xs[sc_cur + num_cands] + 2) : max(0, xs[sc_cur + num_cands + 1] - 2)]
                         if _reread_cell_matches(tv_c, cs_val, ocr, rec, raw_strip=tv_s):
                             return cands + [cs_val, rej, nota, tot, tend]
-                    if sum(cands) == tv and tv > 0 and tv + rej + nota != tot and tot - tv - rej >= 0:
-                        exp_nota = tot - tv - rej
-                        nota_c = clean[:, max(0, xs[start_c + num_cands + 2] + 2) : max(0, xs[start_c + num_cands + 3] - 2)]
-                        nota_s = arr[:, max(0, xs[start_c + num_cands + 2] + 2) : max(0, xs[start_c + num_cands + 3] - 2)]
-                        if _reread_cell_matches(nota_c, exp_nota, ocr, rec, raw_strip=nota_s):
-                            return cands + [tv, rej, exp_nota, tot, tend]
+                    if sum(cands) == tv and tv > 0 and tv + rej + nota != tot:
+                        exp_tot = tv + rej + nota
+                        tot_t = (texts[-2] or "").strip()
+                        tot_match = (bool(re.search(r"[^\d\s]", tot_t)) and tot == 0) or (tot > 0 and (str(tot) in str(exp_tot)))
+                        if tot_match:
+                            return cands + [tv, rej, nota, exp_tot, tend]
+                        if (num_cands + 3, exp_tot) not in tried_cells:
+                            tried_cells.add((num_cands + 3, exp_tot))
+                            tot_c = clean[:, max(0, xs[sc_cur + num_cands + 3] + 2) : max(0, xs[sc_cur + num_cands + 4] - 2)]
+                            tot_s = arr[:, max(0, xs[sc_cur + num_cands + 3] + 2) : max(0, xs[sc_cur + num_cands + 4] - 2)]
+                            if _reread_cell_matches(tot_c, exp_tot, ocr, rec, raw_strip=tot_s):
+                                return cands + [tv, rej, nota, exp_tot, tend]
+                        if tot - tv - rej >= 0 and (num_cands + 2, tot - tv - rej) not in tried_cells:
+                            exp_nota = tot - tv - rej
+                            tried_cells.add((num_cands + 2, exp_nota))
+                            nota_c = clean[:, max(0, xs[sc_cur + num_cands + 2] + 2) : max(0, xs[sc_cur + num_cands + 3] - 2)]
+                            nota_s = arr[:, max(0, xs[sc_cur + num_cands + 2] + 2) : max(0, xs[sc_cur + num_cands + 3] - 2)]
+                            if _reread_cell_matches(nota_c, exp_nota, ocr, rec, raw_strip=nota_s):
+                                return cands + [tv, rej, exp_nota, tot, tend]
                 else:
                     tv, rej, nota, tot = sum(nums[:num_cands]), nums[-3], nums[-4], nums[-2]
                     if sum(cands) + nota == tot and tot > 0:
@@ -357,8 +386,6 @@ def _is_non_booth_strip(strip_png: Path, ocr: RapidOCR) -> bool:
     if re.search(r"round\s*\d+|totdot|total\s*of", joined):
         return True
     ints = [int(t) for t in txts if t.isdigit()]
-    if any(v > 3000 for v in ints):
-        return True
     if any(ints[i : i + 5] == list(range(ints[i], ints[i] + 5)) and 1 <= ints[i] <= 6 for i in range(max(0, len(ints) - 4))):
         return True
     return len(ints) < 3
@@ -768,6 +795,8 @@ def _process_partial_stem(
             continue
         fixed = _repair_strip_row(png_local, len(cand_names), True, rec, ocr)
         if fixed is None:
+            if int(item.get("total_valid_votes") or 0) > 3000:
+                continue
             return False
         repaired_map[idx] = BoothVoteRow(
             serial_no=sr,
