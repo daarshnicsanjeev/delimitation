@@ -222,7 +222,7 @@ def _repair_strip_arr(
     h_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_kernel)
     clean[h_mask > 0] = 255
     ncols = len(xs) - 1
-    while ncols > min_cols and (xs[-1] - xs[-2]) > 140:
+    while ncols > min_cols:
         tail_cell = clean[:, max(0, xs[-2] + 2) : max(0, xs[-1] - 2)]
         if tail_cell.size == 0 or int(np.min(cv2.cvtColor(tail_cell, cv2.COLOR_RGB2GRAY))) > 215:
             xs = xs[:-1]
@@ -346,11 +346,16 @@ def _is_non_booth_strip(strip_png: Path, ocr: RapidOCR) -> bool:
             "votes recorded",
             "postal ballot",
             "polling stations",
+            "page total",
+            "sub total",
+            "total of page",
+            "carry forward",
+            "brought forward",
         )
     ):
         return True
     ints = [int(t) for t in txts if t.isdigit()]
-    if len(ints) >= 5 and ints[:5] == [1, 2, 3, 4, 5]:
+    if any(ints[i : i + 5] == list(range(ints[i], ints[i] + 5)) and 1 <= ints[i] <= 6 for i in range(max(0, len(ints) - 4))):
         return True
     return len(ints) < 3
 

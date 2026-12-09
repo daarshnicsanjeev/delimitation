@@ -637,7 +637,12 @@ def _extract_pdf_fallback(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency:
     return parse_ocr_word_pages(pdf_path, pages_words)
 
 
+NON_FORM20_PREFIXES = ("202401", "201804", "201903", "202201", "1752")
+
+
 def _process_single_pdf(stem: str, url: str, stage_dir: Path, work_dir: Path) -> dict[str, object]:
+    if stem.startswith(NON_FORM20_PREFIXES):
+        raise NonForm20PDFError(f"{stem}.pdf matches confirmed non-Form-20 prefix")
     pdf_path = work_dir / f"{stem}.pdf"
     _download_pdf(url, pdf_path)
 
