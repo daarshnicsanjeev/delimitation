@@ -543,7 +543,7 @@ def _extract_pdf_via_anchor_grid(
             td_c = tend_col + sh if tend_col is not None and 0 <= tend_col + sh < ncols else tend_col
 
             lead = " ".join(rv[: max(1, c_cs[0])]).strip()
-            if page_idx == len(doc) - 1 and not any(k in lead.lower() for k in ("total", "evm", "postal", "polling", "recorded")):
+            if (page_idx == len(doc) - 1 or _ci(rv, t_c) > 3000) and not any(k in lead.lower() for k in ("total", "evm", "postal", "polling", "recorded")):
                 sr_chk = re.sub(r"\D", "", rv[s_c]) if s_c < len(rv) else ""
                 if not sr_chk or _ci(rv, t_c) > 3000:
                     strip_rgb = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 2), max(0, xs[0] - 2) : min(arr.shape[1], xs[c_cs[0]] + 2)]
@@ -561,6 +561,8 @@ def _extract_pdf_via_anchor_grid(
             tend = _ci(rv, td_c)
             if norm_sum:
                 p_sums[norm_sum] = SummaryVoteRow(norm_sum, dict(zip(cand_names, cv)), tv, rej, nota, tot, tend)
+            elif sum(cv) == 0 and tv > 3000:
+                continue
             else:
                 # Focused constraint-guided cell re-read if row fails Gate 1 checksum
                 if sum(cv) != tv or tv + rej + nota != tot:
@@ -630,7 +632,7 @@ def _extract_pdf_fallback(pdf_path: Path, ocr: RapidOCR) -> Form20Constituency:
     full_text = " ".join(w.text for pw in pages_words[:2] for w in pw).upper()
     if ("LIST OF POLLING STATIONS" in full_text or "ANNEXURE-IV" in full_text or "ANNEXURE - IV" in full_text) and "FORM 20" not in full_text and "FINAL RESULT" not in full_text:
         raise NonForm20PDFError(f"{pdf_path.name} is a Polling Station List (not Form 20)")
-    if not any(k in full_text for k in ("FORM 20", "FORM-20", "FINAL RESULT", "POLLING", "ELECTORS", "VALID VOTES")):
+    if not any(k in full_text for k in ("FORM 20", "FORM-20", "FINAL RESULT", "POLLING", "ELECTORS", "VALID VOTES", "(NOTA)", "NONE OF THE ABOVE", "TENDERED VOTES", "REJECTED VOTES")):
         raise NonForm20PDFError(f"{pdf_path.name} missing Form 20 markers on first 2 pages")
     return parse_ocr_word_pages(pdf_path, pages_words)
 
