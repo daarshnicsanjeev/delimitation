@@ -231,6 +231,7 @@ def _repair_strip_arr(
             break
     start_c = ncols - min_cols  # right-aligned from trailing summary cols
 
+    tried_cells: set[tuple[int, int]] = set()
     for pad in (8, 14):
         for use_otsu in (False, True):
             crops: list[np.ndarray | None] = []
@@ -266,20 +267,34 @@ def _repair_strip_arr(
                                 continue
                             raw_t = (texts[ci] or "").strip()
                             pat_ok = (
-                                bool(re.search(r"[^\d\s]", raw_t))
-                                and len(raw_t) == len(str(cand_v))
-                                and all(ch == tc or not ch.isdigit() for ch, tc in zip(raw_t, str(cand_v)))
+                                (bool(re.search(r"[^\d\s]", raw_t)) and len(raw_t) == len(str(cand_v)) and all(ch == tc or not ch.isdigit() for ch, tc in zip(raw_t, str(cand_v))))
+                                or (len(raw_t) >= 2 and len(raw_t) == len(str(cand_v)) and raw_t[0] in ("0", "Q", "O", "D") and raw_t[1:] == str(cand_v)[1:])
                             )
+                            if pat_ok:
+                                cands[ci] = cand_v
+                                return cands + [tv, rej, nota, tot, tend]
+                            if (ci, cand_v) in tried_cells:
+                                continue
+                            tried_cells.add((ci, cand_v))
                             raw_c = clean[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
                             raw_s = arr[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
-                            if pat_ok or _reread_cell_matches(raw_c, cand_v, ocr, rec, raw_strip=raw_s):
+                            if _reread_cell_matches(raw_c, cand_v, ocr, rec, raw_strip=raw_s):
                                 cands[ci] = cand_v
                                 return cands + [tv, rej, nota, tot, tend]
                     if sum(cands) > 0 and sum(cands) != tv and sum(cands) + rej + nota == tot:
+                        cs_val = sum(cands)
+                        if len(str(tv)) == len(str(cs_val)) and str(tv)[-2:] == str(cs_val)[-2:]:
+                            return cands + [cs_val, rej, nota, tot, tend]
                         tv_c = clean[:, max(0, xs[start_c + num_cands] + 2) : max(0, xs[start_c + num_cands + 1] - 2)]
                         tv_s = arr[:, max(0, xs[start_c + num_cands] + 2) : max(0, xs[start_c + num_cands + 1] - 2)]
-                        if _reread_cell_matches(tv_c, sum(cands), ocr, rec, raw_strip=tv_s):
-                            return cands + [sum(cands), rej, nota, tot, tend]
+                        if _reread_cell_matches(tv_c, cs_val, ocr, rec, raw_strip=tv_s):
+                            return cands + [cs_val, rej, nota, tot, tend]
+                    if sum(cands) == tv and tv > 0 and tv + rej + nota != tot and tot - tv - rej >= 0:
+                        exp_nota = tot - tv - rej
+                        nota_c = clean[:, max(0, xs[start_c + num_cands + 2] + 2) : max(0, xs[start_c + num_cands + 3] - 2)]
+                        nota_s = arr[:, max(0, xs[start_c + num_cands + 2] + 2) : max(0, xs[start_c + num_cands + 3] - 2)]
+                        if _reread_cell_matches(nota_c, exp_nota, ocr, rec, raw_strip=nota_s):
+                            return cands + [tv, rej, exp_nota, tot, tend]
                 else:
                     tv, rej, nota, tot = sum(nums[:num_cands]), nums[-3], nums[-4], nums[-2]
                     if sum(cands) + nota == tot and tot > 0:
