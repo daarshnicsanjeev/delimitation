@@ -761,6 +761,44 @@ def _extract_last_page_summaries(
                         tendered_votes=rnums[-1],
                     )
                     break
+    if "Total EVM Votes" not in summaries and "Total Postal Ballot Votes" in summaries and "Total Votes Polled" in summaries:
+        post_s = summaries["Total Postal Ballot Votes"]
+        poll_s = summaries["Total Votes Polled"]
+        booth_rej = sum(b.rejected_votes for b in booths)
+        booth_nota = sum(b.nota for b in booths)
+        booth_tot = sum(b.total_votes for b in booths)
+        booth_tend = sum(b.tendered_votes for b in booths)
+        if (
+            poll_s.total_valid_votes - post_s.total_valid_votes == booth_tv
+            and poll_s.rejected_votes - post_s.rejected_votes == booth_rej
+            and poll_s.nota - post_s.nota == booth_nota
+            and poll_s.total_votes - post_s.total_votes == booth_tot
+        ):
+            summaries["Total EVM Votes"] = SummaryVoteRow(
+                label="Total EVM Votes",
+                candidate_votes=dict(zip(cand_names, booth_cands)),
+                total_valid_votes=booth_tv,
+                rejected_votes=booth_rej,
+                nota=booth_nota,
+                total_votes=booth_tot,
+                tendered_votes=booth_tend,
+            )
+            if sum(post_s.candidate_votes.values()) != post_s.total_valid_votes and sum(poll_s.candidate_votes.values()) == poll_s.total_valid_votes:
+                fixed_post = dict(post_s.candidate_votes)
+                for ci, c in enumerate(cand_names):
+                    exp_p = poll_s.candidate_votes[c] - booth_cands[ci]
+                    if exp_p != fixed_post[c] and exp_p >= 0:
+                        fixed_post[c] = exp_p
+                if sum(fixed_post.values()) == post_s.total_valid_votes:
+                    summaries["Total Postal Ballot Votes"] = SummaryVoteRow(
+                        label="Total Postal Ballot Votes",
+                        candidate_votes=fixed_post,
+                        total_valid_votes=post_s.total_valid_votes,
+                        rejected_votes=post_s.rejected_votes,
+                        nota=post_s.nota,
+                        total_votes=post_s.total_votes,
+                        tendered_votes=post_s.tendered_votes,
+                    )
     return summaries
 
 
