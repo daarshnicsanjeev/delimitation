@@ -106,6 +106,37 @@ def _reread_cell_matches(
     return False
 
 
+def _detect_nota_first_tail(
+    arr: np.ndarray,
+    ys: list[int],
+    xs: list[int],
+    tail_start: int,
+    num_cands: int,
+    ocr: RapidOCR,
+) -> bool:
+    """Return True if the page header puts NOTA before 'Total of valid votes' in the 5 tail columns."""
+    if len(ys) < 2 or tail_start + num_cands + 5 > len(xs) - 1:
+        return False
+    y_top = ys[0]
+    y_bot = ys[min(2, len(ys) - 1)]
+    hdr_texts: list[str] = []
+    for i in range(5):
+        c_idx = tail_start + num_cands + i
+        crop = arr[y_top:y_bot, xs[c_idx] : xs[c_idx + 1]]
+        res, _ = ocr(crop)
+        hdr_texts.append(" ".join(str(t) for _, t, _ in (res or [])).lower())
+    return ("nota" in hdr_texts[0] or "above" in hdr_texts[0]) and "valid" in hdr_texts[1]
+
+
+def _normalize_tail_nums(nums: list[int], num_cands: int, nota_first: bool) -> list[int]:
+    """Reorder [nota, valid_incl_nota, rej, tot, tend] into [valid_excl_nota, rej, nota, tot, tend]."""
+    if not nota_first or len(nums) != num_cands + 5:
+        return nums
+    nota_v, valid_v, rej_v, tot_v, tend_v = nums[-5:]
+    tv_excl = valid_v - nota_v if valid_v >= nota_v else valid_v
+    return [*nums[:num_cands], tv_excl, rej_v, nota_v, tot_v, tend_v]
+
+
 def _read_summary_row_nums(
     row_rgb: np.ndarray,
     clean: np.ndarray,
@@ -447,6 +478,7 @@ def _extract_last_page_summaries(
             need_cols = num_cands + 5
             base_tail = ncols - need_cols
             page_shift = 0
+            nota_first = False
             rot_summaries: dict[str, SummaryVoteRow] = {}
             rot_meta: dict[str, tuple[np.ndarray, int, int, list[int], int, list[int], list]] = {}
 
@@ -482,12 +514,18 @@ def _extract_last_page_summaries(
                             page_shift = sh
                             tail_start = cand_ts
                             nums = cand_nums
+                    if nums[-5] != expected_evm[-5] and nums[-5] == expected_evm[-3]:
+                        nota_first = _detect_nota_first_tail(arr, ys, xs, tail_start, num_cands, ocr)
+                        if nota_first:
+                            nums = _normalize_tail_nums(nums, num_cands, True)
                     for ci in range(need_cols):
                         if nums[ci] != expected_evm[ci]:
                             raw_c = clean[max(0, ys[r] + 1) : min(clean.shape[0], ys[r + 1] - 1), max(0, xs[tail_start + ci] - 2) : min(clean.shape[1], xs[tail_start + ci + 1] + 4)]
                             raw_strip = arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 10), max(0, xs[tail_start + ci] + 2) : min(arr.shape[1], xs[tail_start + ci + 1] - 2)]
                             if _reread_cell_matches(raw_c, expected_evm[ci], ocr, rec, raw_strip=raw_strip):
                                 nums[ci] = expected_evm[ci]
+                elif nota_first:
+                    nums = _normalize_tail_nums(nums, num_cands, True)
 
                 rot_summaries[label] = SummaryVoteRow(
                     label=label,
@@ -505,6 +543,7 @@ def _extract_last_page_summaries(
                     if old_ts != base_tail + page_shift:
                         new_ts = base_tail + page_shift
                         new_nums = _read_summary_row_nums(arr[max(0, y0 - 2) : min(arr.shape[0], y1 + 2), :], cln, y0, y1, rxs, new_ts, need_cols, ocr, rec, row_res=r_res)
+                        new_nums = _normalize_tail_nums(new_nums, num_cands, nota_first)
                         rot_summaries[lbl] = SummaryVoteRow(
                             label=lbl,
                             candidate_votes=dict(zip(cand_names, new_nums[:num_cands])),
