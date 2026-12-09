@@ -222,6 +222,13 @@ def _repair_strip_arr(
     h_mask = cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_kernel)
     clean[h_mask > 0] = 255
     ncols = len(xs) - 1
+    while ncols > min_cols and (xs[-1] - xs[-2]) > 140:
+        tail_cell = clean[:, max(0, xs[-2] + 2) : max(0, xs[-1] - 2)]
+        if tail_cell.size == 0 or int(np.min(cv2.cvtColor(tail_cell, cv2.COLOR_RGB2GRAY))) > 215:
+            xs = xs[:-1]
+            ncols -= 1
+        else:
+            break
     start_c = ncols - min_cols  # right-aligned from trailing summary cols
 
     for pad in (8, 14):
@@ -248,6 +255,31 @@ def _repair_strip_arr(
                     tv, rej, nota, tot, tend = nums[-5:]
                     if sum(cands) == tv and tv + rej + nota == tot and tv > 0:
                         return cands + [tv, rej, nota, tot, tend]
+                    if cands and (xs[start_c + 1] - xs[start_c]) > 200 and sum(cands[1:]) == tv and tv + rej + nota == tot and tv > 0:
+                        return [0] + cands[1:] + [tv, rej, nota, tot, tend]
+                    if tv + rej + nota == tot and tv > 0 and sum(cands) != tv:
+                        diff = tv - sum(cands)
+                        order = sorted(range(num_cands), key=lambda ci: (0 if re.search(r"[^\d\s]", texts[ci] or "") else 1, ci))
+                        for ci in order:
+                            cand_v = cands[ci] + diff
+                            if cand_v < 0:
+                                continue
+                            raw_t = (texts[ci] or "").strip()
+                            pat_ok = (
+                                bool(re.search(r"[^\d\s]", raw_t))
+                                and len(raw_t) == len(str(cand_v))
+                                and all(ch == tc or not ch.isdigit() for ch, tc in zip(raw_t, str(cand_v)))
+                            )
+                            raw_c = clean[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
+                            raw_s = arr[:, max(0, xs[start_c + ci] + 2) : max(0, xs[start_c + ci + 1] - 2)]
+                            if pat_ok or _reread_cell_matches(raw_c, cand_v, ocr, rec, raw_strip=raw_s):
+                                cands[ci] = cand_v
+                                return cands + [tv, rej, nota, tot, tend]
+                    if sum(cands) > 0 and sum(cands) != tv and sum(cands) + rej + nota == tot:
+                        tv_c = clean[:, max(0, xs[start_c + num_cands] + 2) : max(0, xs[start_c + num_cands + 1] - 2)]
+                        tv_s = arr[:, max(0, xs[start_c + num_cands] + 2) : max(0, xs[start_c + num_cands + 1] - 2)]
+                        if _reread_cell_matches(tv_c, sum(cands), ocr, rec, raw_strip=tv_s):
+                            return cands + [sum(cands), rej, nota, tot, tend]
                 else:
                     tv, rej, nota, tot = sum(nums[:num_cands]), nums[-3], nums[-4], nums[-2]
                     if sum(cands) + nota == tot and tot > 0:
@@ -628,6 +660,36 @@ def _extract_last_page_summaries(
                 raw_c = cln[max(0, y0 + 1) : min(cln.shape[0], y1 - 1), max(0, rxs[ts + ci] - 2) : min(cln.shape[1], rxs[ts + ci + 1] + 4)]
                 raw_strip = p_arr[max(0, y0 - 2) : min(p_arr.shape[0], y1 + 10), max(0, rxs[ts + ci] + 2) : min(p_arr.shape[1], rxs[ts + ci + 1] - 2)]
                 if _reread_cell_matches(raw_c, target_val, ocr, rec, raw_strip=raw_strip):
+                    rnums[ci] = target_val
+                    summaries[fix_lbl] = SummaryVoteRow(
+                        label=fix_lbl,
+                        candidate_votes=dict(zip(cand_names, rnums[:num_cands])),
+                        total_valid_votes=rnums[-5],
+                        rejected_votes=rnums[-4],
+                        nota=rnums[-3],
+                        total_votes=rnums[-2],
+                        tendered_votes=rnums[-1],
+                    )
+                    break
+
+        # Second pass: triple-locked algebraic reconciliation after all readable cells are fixed
+        for ci in range(num_cands):
+            evm_v = all_meta["Total EVM Votes"][6][ci]
+            post_v = all_meta["Total Postal Ballot Votes"][6][ci]
+            poll_v = all_meta["Total Votes Polled"][6][ci]
+            if evm_v + post_v == poll_v:
+                continue
+            post_r = all_meta["Total Postal Ballot Votes"][6]
+            poll_r = all_meta["Total Votes Polled"][6]
+            for fix_lbl, target_val in (("Total Postal Ballot Votes", poll_v - evm_v), ("Total Votes Polled", evm_v + post_v)):
+                if target_val < 0:
+                    continue
+                alg_ok = (
+                    (fix_lbl == "Total Postal Ballot Votes" and sum(post_r[:num_cands]) - post_v + target_val == post_r[-5] and sum(poll_r[:num_cands]) == poll_r[-5])
+                    or (fix_lbl == "Total Votes Polled" and sum(poll_r[:num_cands]) - poll_v + target_val == poll_r[-5] and sum(post_r[:num_cands]) == post_r[-5])
+                )
+                if alg_ok:
+                    rnums = all_meta[fix_lbl][6]
                     rnums[ci] = target_val
                     summaries[fix_lbl] = SummaryVoteRow(
                         label=fix_lbl,
