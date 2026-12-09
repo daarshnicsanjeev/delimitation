@@ -44,7 +44,7 @@ MAX_PDF_SECONDS = 300
 
 def _classify_summary_strict(lead: str) -> str:
     low = " ".join(lead.lower().split())
-    if any(bad in low for bad in ("sr.", "sr no", "sl.", "sl no", "serial", "sorial", "candidate", "noofvalid", "castinfavour")):
+    if any(bad in low for bad in ("sr.", "sr no", "sl.", "sl no", "serial", "sorial", "candidate", "noofvalid", "castinfavour", "round", "thisround", "brought", "cumulative")):
         return ""
     if "polled" in low or "votes polled" in low or "grand total" in low or "final total" in low:
         return "Total Votes Polled"
@@ -252,7 +252,16 @@ def _repair_strip_arr(
             nums = [int(re.sub(r"\D", "", t) or "0") for t in texts]
             sc_cur = start_c
             # Handle 1-column right-shift when trailing empty/noisy column was not trimmed
-            if len(nums) == min_cols and sc_cur >= 1 and not (texts[-1] or "").strip() and nums[-3] > 0 and nums[-6] + nums[-5] + nums[-4] == nums[-3]:
+            shift_ok = (
+                len(nums) == min_cols
+                and sc_cur >= 1
+                and not (texts[-1] or "").strip()
+                and (
+                    (nums[-3] > 0 and nums[-6] + nums[-5] + nums[-4] == nums[-3])
+                    or not (texts[-2] or "").strip()
+                )
+            )
+            if shift_ok:
                 left_cell = clean[:, max(0, xs[sc_cur - 1] + 2) : max(0, xs[sc_cur] - 2)]
                 left_crop = None
                 if left_cell.size > 0:
@@ -822,7 +831,7 @@ def _process_partial_stem(
                     booths.append(b)
         else:
             row = next(ok_iter, None)
-            if row is None:
+            if row is None or int(row["total_valid_votes"]) > 3000:
                 continue
             booths.append(
                 BoothVoteRow(
