@@ -730,7 +730,7 @@ def _process_partial_stem(
     disc_local = Path(api.hf_hub_download(HF_REPO_ID, f"{PARTIAL_PREFIX}/{stem}_discrepancies.json", repo_type="dataset"))
     disc = json.loads(disc_local.read_text(encoding="utf-8"))
     bad_list = disc.get("bad", [])
-    if len(bad_list) > 20:
+    if len(bad_list) > 50:
         return False
 
     csv_local = Path(api.hf_hub_download(HF_REPO_ID, f"{PARTIAL_PREFIX}/{stem}_partial_booths.csv", repo_type="dataset"))

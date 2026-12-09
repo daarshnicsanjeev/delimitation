@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
@@ -682,6 +683,10 @@ def _run_worker(stem: str, url: str, prev_cat: str, stage_dir: Path) -> None:
             )
             print(f"NON_FORM20 {stem}: {exc}")
         except Exception as exc:  # noqa: BLE001
+            tb = traceback.format_exc()
+            tb_frames = traceback.extract_tb(exc.__traceback__)
+            last_f = tb_frames[-1] if tb_frames else None
+            err_line = f"{Path(last_f.filename).name}:{last_f.lineno}: {last_f.line}" if last_f else ""
             err_path = stage_dir / f"{stem}_error.json"
             err_path.write_text(
                 json.dumps(
@@ -691,13 +696,15 @@ def _run_worker(stem: str, url: str, prev_cat: str, stage_dir: Path) -> None:
                         "category": prev_cat,
                         "ocr_backend": "AnchorGrid+rec_latin.u8",
                         "error": f"{type(exc).__name__}: {exc}",
+                        "error_line": err_line,
+                        "traceback": tb,
                         "timestamp_utc": utc_now,
                     },
                     indent=2,
                 ),
                 encoding="utf-8",
             )
-            print(f"FAIL {stem}: {type(exc).__name__}: {exc}")
+            print(f"FAIL {stem}: {type(exc).__name__}: {exc} ({err_line})")
 
 
 def _commit_staged_results(api: HfApi, stage_dir: Path, shard: int) -> None:
