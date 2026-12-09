@@ -83,6 +83,10 @@ def _reread_cell_matches(
     full_res, _ = ocr(cv2.copyMakeBorder(raw_c, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255)))
     for _, t, _ in (full_res or []):
         cand_reads.append(str(t))
+    if full_res and len(full_res) >= 2:
+        joined_d = "".join(re.sub(r"\D", "", str(t)) for _, t, _ in sorted(full_res, key=lambda x: sum(p[1] for p in x[0])))
+        if joined_d:
+            cand_reads.append(joined_d)
     if any(int(re.sub(r"\D", "", cr) or "0") == target_val for cr in cand_reads):
         return True
 
@@ -119,20 +123,26 @@ def _read_summary_row_nums(
         row_res, _ = ocr(row_rgb)
     nums = [0] * num_cols
     filled = [False] * num_cols
+    col_hits: list[list[tuple[float, str]]] = [[] for _ in range(num_cols)]
     for box, txt, _sc in (row_res or []):
         d = re.sub(r"\D", "", str(txt).strip())
         if not d or not re.fullmatch(r"[\d,.\s]+", str(txt).strip()):
             continue
         xs_box = [float(p[0]) for p in box]
+        yc = sum(float(p[1]) for p in box) / 4.0
         xc = sum(xs_box) / 4.0
         bw = max(xs_box) - min(xs_box)
         for ci in range(num_cols):
             col_i = tail_start + ci
             col_w = xs[col_i + 1] - xs[col_i]
             if xs[col_i] - 4 <= xc <= xs[col_i + 1] + 4 and bw <= col_w * 1.45:
-                nums[ci] = int(d)
+                col_hits[ci].append((yc, d))
                 filled[ci] = True
                 break
+    for ci, hits in enumerate(col_hits):
+        if hits:
+            hits.sort(key=lambda x: x[0])
+            nums[ci] = int("".join(d for _, d in hits))
     if not all(filled):
         crops = [
             ggr._prep_cell_crop(clean[max(0, y0 + 1) : min(clean.shape[0], y1 - 1), max(0, xs[tail_start + ci] - 2) : min(clean.shape[1], xs[tail_start + ci + 1] + 4)])
@@ -396,7 +406,7 @@ def _extract_last_page_summaries(
 ) -> dict[str, SummaryVoteRow]:
     """Re-extract the last 1-2 pages' summary rows aligned to Page 1's xs_ref with Otsu/RapidOCR fallback."""
     doc = pdfium.PdfDocument(str(pdf_path))
-    rot_deg = ggr._detect_rotation_smart(ocr, doc[0])
+    rot_deg = 0
     num_cands = len(cand_names)
     summaries: dict[str, SummaryVoteRow] = {}
     booth_cands = [sum(b.candidate_votes[c] for b in booths) for c in cand_names]
@@ -514,6 +524,7 @@ def _extract_last_page_summaries(
                         all_meta[k] = (arr, cln, y0, y1, rxs, ts, rnums)
             evm_ok = "Total EVM Votes" in rot_summaries and rot_summaries["Total EVM Votes"].total_valid_votes == booth_tv
             if evm_ok or (len(rot_summaries) >= 2 and "Total EVM Votes" in rot_summaries) or (page_idx == len(doc) - 1 and "Total Votes Polled" in rot_summaries and rot_summaries["Total Votes Polled"].total_valid_votes > 0):
+                rot_deg = try_rot
                 break
 
     if "Total EVM Votes" in all_meta and "Total Postal Ballot Votes" in all_meta and "Total Votes Polled" in all_meta:
@@ -523,29 +534,40 @@ def _extract_last_page_summaries(
         poll_vals = all_meta["Total Votes Polled"][6]
         cur_hits = sum(1 for ci in range(num_cands) if evm_vals[ci] + post_vals[ci] == poll_vals[ci])
         if cur_hits < max(1, num_cands // 2):
+            p_arr, p_cln, py0, py1, prxs, pts, _ = all_meta["Total Postal Ballot Votes"]
+            l_arr, l_cln, ly0, ly1, lrxs, lts, _ = all_meta["Total Votes Polled"]
+            p_res, _ = ocr(p_arr[max(0, py0 - 2) : min(p_arr.shape[0], py1 + 2), :])
+            l_res, _ = ocr(l_arr[max(0, ly0 - 2) : min(l_arr.shape[0], ly1 + 2), :])
+            post_cache = {0: post_vals}
+            poll_cache = {0: poll_vals}
             for sh in (-1, 1):
-                p_arr, p_cln, py0, py1, prxs, pts, _ = all_meta["Total Postal Ballot Votes"]
-                l_arr, l_cln, ly0, ly1, lrxs, lts, _ = all_meta["Total Votes Polled"]
-                if pts + sh < 1 or pts + sh + need_cols > len(prxs) - 1 or lts + sh < 1 or lts + sh + need_cols > len(lrxs) - 1:
+                if 1 <= pts + sh and pts + sh + need_cols <= len(prxs) - 1:
+                    post_cache[sh] = _read_summary_row_nums(p_arr[max(0, py0 - 2) : min(p_arr.shape[0], py1 + 2), :], p_cln, py0, py1, prxs, pts + sh, need_cols, ocr, rec, row_res=p_res)
+                if 1 <= lts + sh and lts + sh + need_cols <= len(lrxs) - 1:
+                    poll_cache[sh] = _read_summary_row_nums(l_arr[max(0, ly0 - 2) : min(l_arr.shape[0], ly1 + 2), :], l_cln, ly0, ly1, lrxs, lts + sh, need_cols, ocr, rec, row_res=l_res)
+            best_pair = None
+            for sp, sl in ((-1, -1), (1, 1), (0, -1), (0, 1), (-1, 0), (1, 0)):
+                if sp not in post_cache or sl not in poll_cache:
                     continue
-                sh_post = _read_summary_row_nums(p_arr[max(0, py0 - 2) : min(p_arr.shape[0], py1 + 2), :], p_cln, py0, py1, prxs, pts + sh, need_cols, ocr, rec)
-                sh_poll = _read_summary_row_nums(l_arr[max(0, ly0 - 2) : min(l_arr.shape[0], ly1 + 2), :], l_cln, ly0, ly1, lrxs, lts + sh, need_cols, ocr, rec)
-                sh_hits = sum(1 for ci in range(num_cands) if evm_vals[ci] + sh_post[ci] == sh_poll[ci])
+                sh_hits = sum(1 for ci in range(num_cands) if evm_vals[ci] + post_cache[sp][ci] == poll_cache[sl][ci])
                 if sh_hits > cur_hits:
                     cur_hits = sh_hits
-                    all_meta["Total Postal Ballot Votes"] = (p_arr, p_cln, py0, py1, prxs, pts + sh, sh_post)
-                    all_meta["Total Votes Polled"] = (l_arr, l_cln, ly0, ly1, lrxs, lts + sh, sh_poll)
-                    for lbl, rnums in (("Total Postal Ballot Votes", sh_post), ("Total Votes Polled", sh_poll)):
-                        summaries[lbl] = SummaryVoteRow(
-                            label=lbl,
-                            candidate_votes=dict(zip(cand_names, rnums[:num_cands])),
-                            total_valid_votes=rnums[-5],
-                            rejected_votes=rnums[-4],
-                            nota=rnums[-3],
-                            total_votes=rnums[-2],
-                            tendered_votes=rnums[-1],
-                        )
-                    break
+                    best_pair = (sp, sl)
+            if best_pair is not None:
+                sp, sl = best_pair
+                sh_post, sh_poll = post_cache[sp], poll_cache[sl]
+                all_meta["Total Postal Ballot Votes"] = (p_arr, p_cln, py0, py1, prxs, pts + sp, sh_post)
+                all_meta["Total Votes Polled"] = (l_arr, l_cln, ly0, ly1, lrxs, lts + sl, sh_poll)
+                for lbl, rnums in (("Total Postal Ballot Votes", sh_post), ("Total Votes Polled", sh_poll)):
+                    summaries[lbl] = SummaryVoteRow(
+                        label=lbl,
+                        candidate_votes=dict(zip(cand_names, rnums[:num_cands])),
+                        total_valid_votes=rnums[-5],
+                        rejected_votes=rnums[-4],
+                        nota=rnums[-3],
+                        total_votes=rnums[-2],
+                        tendered_votes=rnums[-1],
+                    )
 
         for ci in range(need_cols):
             evm_v = all_meta["Total EVM Votes"][6][ci]
