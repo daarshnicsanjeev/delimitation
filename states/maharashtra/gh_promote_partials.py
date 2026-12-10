@@ -423,17 +423,19 @@ def _recover_missing_serial_rows(
     ocr: RapidOCR,
     rec: ggr._RecLatinONNX,
 ) -> list[BoothVoteRow]:
-    """Recover thin booth rows missed by _detect_anchor_bands when integer serials have a small gap."""
-    int_serials = {int(b.serial_no) for b in booths if str(b.serial_no).isdigit()}
+    """Recover booth rows missed by _detect_anchor_bands when integer serials have gaps."""
+    sane_cap = max(len(booths) + 250, 800)
+    int_serials = {int(b.serial_no) for b in booths if str(b.serial_no).isdigit() and 1 <= int(b.serial_no) <= sane_cap}
     if not int_serials:
         return booths
     missing = sorted(set(range(1, max(int_serials) + 1)) - int_serials)
-    if not (0 < len(missing) <= 20):
+    if not (0 < len(missing) <= 120):
         return booths
 
     doc = pdfium.PdfDocument(str(pdf_path))
     rot_deg = ggr._detect_rotation_smart(ocr, doc[0])
-    page_order = [len(doc) - 1] + ([len(doc) - 2] if len(doc) >= 2 else []) + ([len(doc) - 3] if len(doc) >= 3 else [])
+    last_pages = [len(doc) - 1] + ([len(doc) - 2] if len(doc) >= 2 else []) + ([len(doc) - 3] if len(doc) >= 3 else [])
+    page_order = last_pages + [pi for pi in range(len(doc)) if pi not in last_pages]
     remaining = list(missing)
     recovered: list[BoothVoteRow] = []
     nc = len(cand_names)
@@ -448,6 +450,14 @@ def _recover_missing_serial_rows(
             pil_img = pil_img.rotate(rot_deg, expand=True)
         arr = ggr._deskew_rgb(np.array(pil_img))
         ys, xs, _ = ggr._detect_anchor_bands(arr)
+        if len(xs) - 1 < need or (arr.shape[0] > arr.shape[1] and len(xs) - 1 > len(ys) + 5):
+            # Some PDFs have individual portrait-rotated continuation pages
+            for alt_rot in (-90, 90):
+                alt_arr = ggr._deskew_rgb(np.array(pil_img.rotate(alt_rot, expand=True)))
+                alt_ys, alt_xs, _ = ggr._detect_anchor_bands(alt_arr)
+                if len(alt_xs) - 1 >= need and not (alt_arr.shape[0] > alt_arr.shape[1] and len(alt_xs) - 1 > len(alt_ys) + 5):
+                    arr, ys, xs = alt_arr, alt_ys, alt_xs
+                    break
         if len(xs) - 1 >= need:
             xs_ref = xs
         elif xs_ref is not None:
@@ -460,8 +470,10 @@ def _recover_missing_serial_rows(
             if len(p0_xs) - 1 >= need:
                 xs_ref = p0_xs
                 xs = xs_ref
-        if len(ys) < 2 or len(xs) - 1 < need:
+        if len(xs) - 1 < need:
             continue
+        if len(ys) < 2:
+            ys = [0, arr.shape[0] - 1]
         ts = (len(xs) - 1) - need
         g_full = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
         bw_full = cv2.adaptiveThreshold(~g_full, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
@@ -470,11 +482,11 @@ def _recover_missing_serial_rows(
         cln = arr.copy()
         cln[(h_full > 0) | (v_full > 0)] = 255
 
-        for r in range(2, len(ys) - 1):
+        for r in range(0 if len(ys) == 2 else 2, len(ys) - 1):
             if not remaining:
                 break
             band_h = ys[r + 1] - ys[r]
-            if not (30 < band_h <= 350):
+            if not (14 <= band_h <= arr.shape[0]):
                 continue
             band_g = cv2.cvtColor(arr[max(0, ys[r] - 2) : min(arr.shape[0], ys[r + 1] + 4), xs[0] : xs[-1]], cv2.COLOR_RGB2GRAY)
             _, bw = cv2.threshold(band_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -496,7 +508,7 @@ def _recover_missing_serial_rows(
                     y0, y1 = sub_ys[si], sub_ys[si + 1]
                     if 12 <= y1 - y0 <= 40:
                         cand_pairs.append((y0, y1, None))
-            elif 20 <= band_h <= 100 and remaining:
+            elif 14 <= band_h <= 100 and remaining:
                 lead_crops = [ggr._prep_cell_crop(cln[ys[r] : ys[r + 1], xs[c] : xs[c + 1]]) for c in range(min(ts, 3))]
                 for sr_txt in rec.recognize_batch(lead_crops):
                     sr_d = re.sub(r"\D", "", sr_txt)
@@ -905,7 +917,7 @@ def _process_partial_stem(
     disc_local = Path(api.hf_hub_download(HF_REPO_ID, f"{PARTIAL_PREFIX}/{stem}_discrepancies.json", repo_type="dataset"))
     disc = json.loads(disc_local.read_text(encoding="utf-8"))
     bad_list = disc.get("bad", [])
-    if len(bad_list) > 50:
+    if len(bad_list) > 80:
         return False
 
     csv_local = Path(api.hf_hub_download(HF_REPO_ID, f"{PARTIAL_PREFIX}/{stem}_partial_booths.csv", repo_type="dataset"))
