@@ -425,12 +425,15 @@ def _recover_missing_serial_rows(
 ) -> list[BoothVoteRow]:
     """Recover booth rows missed by _detect_anchor_bands when integer serials have gaps."""
     sane_cap = max(len(booths) + 250, 800)
-    int_serials = {int(b.serial_no) for b in booths if str(b.serial_no).isdigit() and 1 <= int(b.serial_no) <= sane_cap}
+    int_ps = {int(b.polling_station) for b in booths if str(b.polling_station).isdigit() and 1 <= int(b.polling_station) <= sane_cap}
+    int_sr = {int(b.serial_no) for b in booths if str(b.serial_no).isdigit() and 1 <= int(b.serial_no) <= sane_cap}
+    int_serials = int_ps if len(int_ps) >= len(booths) * 0.6 else int_sr
     if not int_serials:
         return booths
     missing = sorted(set(range(1, max(int_serials) + 1)) - int_serials)
     if not (0 < len(missing) <= 120):
         return booths
+    seen_sigs = {(tuple(b.candidate_votes.get(c, 0) for c in cand_names), b.total_valid_votes, b.nota) for b in booths}
 
     doc = pdfium.PdfDocument(str(pdf_path))
     rot_deg = ggr._detect_rotation_smart(ocr, doc[0])
@@ -541,6 +544,10 @@ def _recover_missing_serial_rows(
                     fixed = _repair_strip_arr(row_rgb, nc, True, rec, ocr)
                 if fixed is None:
                     continue
+                sig = (tuple(fixed[: len(cand_names)]), fixed[-5], fixed[-3])
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
                 if forced_sr is not None and int(forced_sr) in remaining:
                     remaining.remove(int(forced_sr))
                     sr = forced_sr
