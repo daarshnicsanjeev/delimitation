@@ -1,0 +1,22 @@
+{
+  "id": "sanjeevchaodhari/maharashtra-form-20-glm-5-3-flash-tpu",
+  "title": "Maharashtra Form 20 GLM-5.3-Flash TPU",
+  "code_file": "run_form20_glm53_tpu.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": true,
+  "enable_internet": true,
+  "keywords": [],
+  "dataset_sources": [
+    "tentenshishi/glm53-flash-iq3xxs-1",
+    "tentenshishi/glm53-flash-iq3xxs-2",
+    "anveshbonagiri/glm-5-3-flash-serve-runtime"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "docker_image": "gcr.io/kaggle-images/python@sha256:81b1e7c4b4f0f2a7e0a33943c95754b1b7af6b30d65221633a284b6b601cd84a",
+  "machine_shape": "TpuV5E8"
+}
