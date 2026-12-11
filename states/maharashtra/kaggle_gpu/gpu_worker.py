@@ -7,6 +7,7 @@ import re
 import tarfile
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download
@@ -14,15 +15,16 @@ from huggingface_hub import HfApi, hf_hub_download
 HF_REPO = "daarshnicsanjeev/mh-delimitation-checkpoints"
 RELEASE_URL = "https://github.com/daarshnicsanjeev/delimitation/releases/download/form20-partials-le80/partials_le80.tar.gz"
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-gpu-sanjeev-7741")
+DATA_NTFY_TOPIC = os.getenv("DATA_NTFY_TOPIC", "mh-delim-gpu-data-sanjeev-7741")
 OUT_DIR = Path("/kaggle/working/gpu_recovered_v2")
 CACHE_DIR = Path("/kaggle/working/partials_le80")
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
 
-def notify(msg: str, title: str = "GPU Worker") -> None:
+def notify(msg: str, title: str = "GPU Worker", topic: str | None = None) -> None:
     try:
         req = urllib.request.Request(
-            f"https://ntfy.sh/{NTFY_TOPIC}",
+            f"https://ntfy.sh/{topic or NTFY_TOPIC}",
             data=msg.encode("utf-8")[:3800],
             headers={"Title": title},
             method="POST",
@@ -30,6 +32,20 @@ def notify(msg: str, title: str = "GPU Worker") -> None:
         urllib.request.urlopen(req, timeout=10).read()
     except Exception:
         pass
+
+
+def _export_to_ntfy(stem: str, out_json: Path) -> None:
+    flag = out_json.with_suffix(".json.exported")
+    if flag.exists() or not out_json.exists():
+        return
+    raw = out_json.read_bytes()
+    b64 = base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
+    chunk_sz = 2800
+    chunks = [b64[i : i + chunk_sz] for i in range(0, len(b64), chunk_sz)] or [""]
+    for i, ch in enumerate(chunks, 1):
+        notify(ch, title=f"GPU_JSON:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
+        time.sleep(0.25)
+    flag.write_text("ok", encoding="utf-8")
 
 
 def _check_row_math(vals: list[int], num_cands: int) -> bool:
@@ -138,6 +154,7 @@ def main() -> None:
     for stem in partials:
         out_json = OUT_DIR / f"{stem}_ollama.json"
         if out_json.exists():
+            _export_to_ntfy(stem, out_json)
             continue
         if source == "hf":
             strips = [f for f in files if f.startswith(f"maharashtra/form20_partial/{stem}_bad_") and f.endswith(".png")]
@@ -195,6 +212,7 @@ def main() -> None:
 
         out_payload = {"verified": verified, "guesses": guesses, "total_strips": len(strip_paths)}
         out_json.write_text(json.dumps(out_payload, indent=2), encoding="utf-8")
+        _export_to_ntfy(stem, out_json)
         if api is not None:
             try:
                 api.upload_file(
