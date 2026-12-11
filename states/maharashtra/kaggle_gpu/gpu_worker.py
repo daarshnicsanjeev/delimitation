@@ -1,6 +1,7 @@
 """Hot-reloadable GPU worker executing Form 20 strip recovery via local Ollama (glm-ocr + qwen3-vl:8b)."""
 import base64
 import csv
+import io
 import json
 import os
 import re
@@ -11,13 +12,14 @@ import zlib
 from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download
+from PIL import Image, ImageOps
 
 HF_REPO = "daarshnicsanjeev/mh-delimitation-checkpoints"
 RELEASE_URL = "https://github.com/daarshnicsanjeev/delimitation/releases/download/form20-partials-le80/partials_le80.tar.gz"
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-gpu-sanjeev-7741")
 DATA_NTFY_TOPIC = os.getenv("DATA_NTFY_TOPIC", "mh-delim-gpu-data-sanjeev-7741")
-OUT_DIR = Path("/kaggle/working/gpu_recovered_v3")
-V2_DIR = Path("/kaggle/working/gpu_recovered_v2")
+OUT_DIR = Path("/kaggle/working/gpu_recovered_v4")
+V3_DIR = Path("/kaggle/working/gpu_recovered_v3")
 CACHE_DIR = Path("/kaggle/working/partials_le80")
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
@@ -44,7 +46,7 @@ def _export_to_ntfy(stem: str, out_json: Path) -> None:
     chunk_sz = 2800
     chunks = [b64[i : i + chunk_sz] for i in range(0, len(b64), chunk_sz)] or [""]
     for i, ch in enumerate(chunks, 1):
-        notify(ch, title=f"GPU_JSON_V3:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
+        notify(ch, title=f"GPU_JSON_V4:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
         time.sleep(0.25)
     flag.write_text("ok", encoding="utf-8")
 
@@ -104,8 +106,21 @@ def _extract_tail_ints(txt: str, need: int) -> list[int] | None:
     return None
 
 
+def _encode_upscaled(png_path: Path, scale: float = 2.5) -> str:
+    try:
+        with Image.open(png_path) as im:
+            rgb = im.convert("RGB")
+            up = rgb.resize((int(rgb.width * scale), int(rgb.height * scale)), Image.Resampling.LANCZOS)
+            padded = ImageOps.expand(up, border=16, fill="white")
+            buf = io.BytesIO()
+            padded.save(buf, format="PNG")
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return base64.b64encode(png_path.read_bytes()).decode("ascii")
+
+
 def ask_ollama_strip(png_path: Path, num_cands: int, model: str) -> tuple[list[int] | None, str]:
-    b64 = base64.b64encode(png_path.read_bytes()).decode("ascii")
+    b64 = _encode_upscaled(png_path)
     need = num_cands + 5
     if model == "glm-ocr":
         prompt = "Table Recognition:"
@@ -206,15 +221,16 @@ def main() -> None:
             if c not in ("serial_no", "polling_station", "total_valid_votes", "rejected_votes", "nota", "total_votes", "tendered_votes")
         ])
         verified = {}
-        v2_p = V2_DIR / f"{stem}_ollama.json"
-        if v2_p.exists():
+        v3_p = V3_DIR / f"{stem}_ollama.json"
+        if v3_p.exists():
             try:
-                verified.update(json.loads(v2_p.read_text(encoding="utf-8")).get("verified", {}))
+                verified.update(json.loads(v3_p.read_text(encoding="utf-8")).get("verified", {}))
             except Exception:
                 pass
         guesses = {}
         t0 = time.time()
         todo = [lp for lp in strip_paths if lp.name not in verified]
+        still_pending = []
         for idx, lp in enumerate(todo, 1):
             try:
                 vals, raw = ask_ollama_strip(lp, num_cands, "glm-ocr")
@@ -223,9 +239,23 @@ def main() -> None:
             if vals and _check_row_math(vals, num_cands):
                 verified[lp.name] = vals
             else:
-                guesses[lp.name] = {"model": "glm-ocr", "vals": vals, "raw": raw[:350]}
+                guesses[lp.name] = {"model": "glm-ocr-2.5x", "vals": vals, "raw": raw[:350]}
+                still_pending.append(lp)
             if idx % 15 == 0:
-                notify(f"{stem} v3 glm-ocr {idx}/{len(todo)} (verified={len(verified)}/{len(strip_paths)})", title="GPU Strip Heartbeat")
+                notify(f"{stem} v4 glm-ocr {idx}/{len(todo)} (verified={len(verified)}/{len(strip_paths)})", title="GPU Strip Heartbeat")
+
+        for idx, lp in enumerate(still_pending, 1):
+            try:
+                vals, raw = ask_ollama_strip(lp, num_cands, "qwen3-vl:8b")
+            except Exception as e:
+                vals, raw = None, f"ERR:{e}"
+            if vals and _check_row_math(vals, num_cands):
+                verified[lp.name] = vals
+                guesses.pop(lp.name, None)
+            elif vals or raw:
+                guesses[lp.name] = {"model": "qwen3-vl-2.5x", "vals": vals, "raw": raw[:350]}
+            if idx % 15 == 0:
+                notify(f"{stem} v4 qwen3-vl {idx}/{len(still_pending)} (verified={len(verified)}/{len(strip_paths)})", title="GPU Strip Heartbeat")
 
         out_payload = {"verified": verified, "guesses": guesses, "total_strips": len(strip_paths)}
         out_json.write_text(json.dumps(out_payload, indent=2), encoding="utf-8")
