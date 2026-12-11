@@ -16,7 +16,8 @@ HF_REPO = "daarshnicsanjeev/mh-delimitation-checkpoints"
 RELEASE_URL = "https://github.com/daarshnicsanjeev/delimitation/releases/download/form20-partials-le80/partials_le80.tar.gz"
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-gpu-sanjeev-7741")
 DATA_NTFY_TOPIC = os.getenv("DATA_NTFY_TOPIC", "mh-delim-gpu-data-sanjeev-7741")
-OUT_DIR = Path("/kaggle/working/gpu_recovered_v2")
+OUT_DIR = Path("/kaggle/working/gpu_recovered_v3")
+V2_DIR = Path("/kaggle/working/gpu_recovered_v2")
 CACHE_DIR = Path("/kaggle/working/partials_le80")
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
@@ -43,7 +44,7 @@ def _export_to_ntfy(stem: str, out_json: Path) -> None:
     chunk_sz = 2800
     chunks = [b64[i : i + chunk_sz] for i in range(0, len(b64), chunk_sz)] or [""]
     for i, ch in enumerate(chunks, 1):
-        notify(ch, title=f"GPU_JSON:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
+        notify(ch, title=f"GPU_JSON_V3:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
         time.sleep(0.25)
     flag.write_text("ok", encoding="utf-8")
 
@@ -57,6 +58,36 @@ def _check_row_math(vals: list[int], num_cands: int) -> bool:
 
 
 def _extract_tail_ints(txt: str, need: int) -> list[int] | None:
+    num_cands = need - 5
+    if "<td" in txt.lower():
+        cells_raw = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", txt, flags=re.I | re.S)
+        parsed = []
+        for c in cells_raw:
+            s = re.sub(r"<[^>]+>", "", c).strip()
+            s = s.replace(",", "")
+            if not s or s in ("-", "—", "–", "nil", "NA", "N/A", "."):
+                parsed.append(0)
+            else:
+                m_num = re.search(r"\d+", s)
+                parsed.append(int(m_num.group(0)) if m_num else None)
+        # Keep only rows/windows of integer values
+        clean = [x if x is not None else 0 for x in parsed]
+        cands = []
+        if len(clean) >= need:
+            cands.append(clean[-need:])
+            if len(clean) >= need + 2:
+                cands.append(clean[2 : 2 + need])
+                cands.append(clean[1 : 1 + need])
+        if len(clean) == need - 1:
+            cands.append(clean + [0])
+        if len(clean) >= need + 1:
+            cands.append(clean[-(need - 1) :] + [0])
+        for cand in cands:
+            if _check_row_math(cand, num_cands):
+                return cand
+        if cands:
+            return cands[0]
+
     m = re.search(r"\[[\d,\s]+\]", txt)
     if m:
         try:
@@ -175,40 +206,26 @@ def main() -> None:
             if c not in ("serial_no", "polling_station", "total_valid_votes", "rejected_votes", "nota", "total_votes", "tendered_votes")
         ])
         verified = {}
+        v2_p = V2_DIR / f"{stem}_ollama.json"
+        if v2_p.exists():
+            try:
+                verified.update(json.loads(v2_p.read_text(encoding="utf-8")).get("verified", {}))
+            except Exception:
+                pass
         guesses = {}
         t0 = time.time()
-        pending = []
-        sample_sent = False
-        for idx, lp in enumerate(strip_paths, 1):
+        todo = [lp for lp in strip_paths if lp.name not in verified]
+        for idx, lp in enumerate(todo, 1):
             try:
                 vals, raw = ask_ollama_strip(lp, num_cands, "glm-ocr")
             except Exception as e:
                 vals, raw = None, f"ERR:{e}"
-            if done_count == 0 and idx == 1 and not sample_sent:
-                notify(f"{lp.name} glm-ocr: {raw[:400]}", title="GPU Sample")
             if vals and _check_row_math(vals, num_cands):
                 verified[lp.name] = vals
             else:
-                if vals:
-                    guesses[lp.name] = {"model": "glm-ocr", "vals": vals}
-                pending.append(lp)
+                guesses[lp.name] = {"model": "glm-ocr", "vals": vals, "raw": raw[:350]}
             if idx % 15 == 0:
-                notify(f"{stem} glm-ocr {idx}/{len(strip_paths)} (verified={len(verified)})", title="GPU Strip Heartbeat")
-
-        for idx, lp in enumerate(pending, 1):
-            try:
-                vals, raw = ask_ollama_strip(lp, num_cands, "qwen3-vl:8b")
-            except Exception as e:
-                vals, raw = None, f"ERR:{e}"
-            if done_count == 0 and idx == 1 and not sample_sent:
-                notify(f"{lp.name} qwen3-vl: {raw[:400]}", title="GPU Sample")
-                sample_sent = True
-            if vals and _check_row_math(vals, num_cands):
-                verified[lp.name] = vals
-            elif vals:
-                guesses[lp.name] = {"model": "qwen3-vl:8b", "vals": vals}
-            if idx % 15 == 0:
-                notify(f"{stem} qwen3-vl {idx}/{len(pending)} (verified={len(verified)})", title="GPU Strip Heartbeat")
+                notify(f"{stem} v3 glm-ocr {idx}/{len(todo)} (verified={len(verified)}/{len(strip_paths)})", title="GPU Strip Heartbeat")
 
         out_payload = {"verified": verified, "guesses": guesses, "total_strips": len(strip_paths)}
         out_json.write_text(json.dumps(out_payload, indent=2), encoding="utf-8")
