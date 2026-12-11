@@ -25,7 +25,7 @@ RELEASE_URL = "https://github.com/daarshnicsanjeev/delimitation/releases/downloa
 QUEUE_URL = "https://raw.githubusercontent.com/daarshnicsanjeev/delimitation/main/states/maharashtra/pending_queue.json"
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-gpu-sanjeev-7741")
 DATA_NTFY_TOPIC = os.getenv("DATA_NTFY_TOPIC", "mh-delim-gpu-data-sanjeev-7741")
-OUT_DIR = Path("/kaggle/working/gpu_pages_v5")
+OUT_DIR = Path("/kaggle/working/gpu_bands_v6")
 CACHE_DIR = Path("/kaggle/working/partials_le80")
 PDF_DIR = Path("/kaggle/working/pdfs")
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
@@ -181,28 +181,44 @@ def main() -> None:
         t0 = time.time()
         doc = fitz.open(str(pdf_p))
         all_verified = []
+        seen_keys = set()
         summary_candidates = []
         for pno in range(len(doc)):
-            pix = doc[pno].get_pixmap(dpi=180)
+            pix = doc[pno].get_pixmap(dpi=250)
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            try:
-                html = _ask_glm_ocr_page(img)
-            except Exception as e:
-                html = f"ERR:{e}"
-            vrows, orows = _parse_tr_rows(html, num_cands)
-            for vr in vrows:
-                vr["page"] = pno + 1
-                if vr["vals"][-5] <= 3000:
-                    all_verified.append(vr)
-                else:
-                    summary_candidates.append(vr)
-            for orow in orows:
-                lbl_l = orow["label"].lower()
-                if any(k in lbl_l for k in ("total", "evm", "postal", "polled")):
-                    orow["page"] = pno + 1
-                    summary_candidates.append(orow)
-            if done_count == 0 and pno == 0:
-                notify(f"{stem} p1: {len(vrows)} verified rows, {len(orows)} other rows | {html[:260]}", title="GPU Page Sample")
+            h = img.height
+            # Slice into 4 overlapping horizontal bands (~6-8 rows each) so glm-ocr never truncates
+            step = max(1, h // 4)
+            ov = max(40, h // 16)
+            bands = []
+            for bi in range(4):
+                y0 = max(0, bi * step - (ov if bi > 0 else 0))
+                y1 = min(h, (bi + 1) * step + (ov if bi < 3 else 0))
+                bands.append(img.crop((0, y0, img.width, y1)))
+
+            for bi, band in enumerate(bands):
+                try:
+                    html = _ask_glm_ocr_page(band)
+                except Exception as e:
+                    html = f"ERR:{e}"
+                vrows, orows = _parse_tr_rows(html, num_cands)
+                for vr in vrows:
+                    key = tuple(vr["vals"])
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    vr["page"] = pno + 1
+                    if vr["vals"][-5] <= 3000:
+                        all_verified.append(vr)
+                    else:
+                        summary_candidates.append(vr)
+                for orow in orows:
+                    lbl_l = orow["label"].lower()
+                    if any(k in lbl_l for k in ("total", "evm", "postal", "polled")):
+                        orow["page"] = pno + 1
+                        summary_candidates.append(orow)
+                if done_count == 0 and pno == 0 and bi == 1:
+                    notify(f"{stem} p1b2: {len(vrows)} verified, {len(orows)} other | {html[:240]}", title="GPU Band Sample")
 
         payload = {
             "stem": stem,
