@@ -1,13 +1,11 @@
-"""Hot-reloadable GPU worker v5: full-page Form 20 Table Recognition via Ollama glm-ocr."""
+"""Hot-reloadable GPU worker v7: full-page 180-DPI glm-ocr with auto-rotation & auto num_cands."""
 import base64
-import csv
 import io
 import json
 import os
 import re
 import subprocess
 import sys
-import tarfile
 import time
 import urllib.request
 import zlib
@@ -21,16 +19,24 @@ except ImportError:
 
 from PIL import Image
 
-RELEASE_URL = "https://github.com/daarshnicsanjeev/delimitation/releases/download/form20-partials-le80/partials_le80.tar.gz"
 QUEUE_URL = "https://raw.githubusercontent.com/daarshnicsanjeev/delimitation/main/states/maharashtra/pending_queue.json"
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-gpu-sanjeev-7741")
 DATA_NTFY_TOPIC = os.getenv("DATA_NTFY_TOPIC", "mh-delim-gpu-data-sanjeev-7741")
-OUT_DIR = Path("/kaggle/working/gpu_bands_v6")
-CACHE_DIR = Path("/kaggle/working/partials_le80")
+OUT_DIR = Path("/kaggle/working/gpu_pages_v7")
 PDF_DIR = Path("/kaggle/working/pdfs")
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
-TARGET_STEMS = [
+PRIORITY_STEMS = [
+    "2024121974",
+    "2024122078",
+    "2024122092",
+    "2024122352",
+    "2024121945",
+    "2024122094",
+    "2024122373-1",
+    "2024121993",
+]
+DONE_V5 = {
     "2024122315-1",
     "2024122388",
     "2024122356",
@@ -39,7 +45,7 @@ TARGET_STEMS = [
     "2024121952",
     "2024122465",
     "2024121983",
-]
+}
 
 
 def notify(msg: str, title: str = "GPU Worker", topic: str | None = None) -> None:
@@ -64,21 +70,9 @@ def _export_to_ntfy(stem: str, out_json: Path) -> None:
     chunk_sz = 2800
     chunks = [b64[i : i + chunk_sz] for i in range(0, len(b64), chunk_sz)] or [""]
     for i, ch in enumerate(chunks, 1):
-        notify(ch, title=f"GPU_PAGES_V5:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
+        notify(ch, title=f"GPU_PAGES_V7:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
         time.sleep(0.25)
     flag.write_text("ok", encoding="utf-8")
-
-
-def _ensure_release_cache() -> Path:
-    if not (CACHE_DIR / "_done.flag").exists():
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tar_p = CACHE_DIR / "partials_le80.tar.gz"
-        urllib.request.urlretrieve(RELEASE_URL, tar_p)
-        with tarfile.open(tar_p, "r:gz") as tf:
-            tf.extractall(CACHE_DIR)
-        tar_p.unlink(missing_ok=True)
-        (CACHE_DIR / "_done.flag").write_text("ok", encoding="utf-8")
-    return CACHE_DIR
 
 
 def _check_row_math(vals: list[int], num_cands: int) -> bool:
@@ -125,8 +119,19 @@ def _parse_tr_rows(html: str, num_cands: int) -> tuple[list[dict], list[dict]]:
         if matched:
             verified_rows.append({"label": row_label, "vals": matched})
         else:
-            other_rows.append({"label": row_label, "texts": texts[:need + 3]})
+            other_rows.append({"label": row_label, "texts": texts[: need + 3]})
     return verified_rows, other_rows
+
+
+def _infer_num_cands(html: str) -> int | None:
+    best_nc, best_hits = None, 0
+    for nc in range(4, 36):
+        vrows, _ = _parse_tr_rows(html, nc)
+        hits = sum(1 for r in vrows if r["vals"][-5] <= 3000)
+        if hits > best_hits:
+            best_hits = hits
+            best_nc = nc
+    return best_nc if best_hits >= 2 else None
 
 
 def _ask_glm_ocr_page(img: Image.Image) -> str:
@@ -148,80 +153,98 @@ def _ask_glm_ocr_page(img: Image.Image) -> str:
     return resp.get("message", {}).get("content", "")
 
 
+def _render_rot(page: "fitz.Page", rot: int, dpi: int = 180) -> Image.Image:
+    pix = page.get_pixmap(dpi=dpi)
+    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    if rot:
+        img = img.rotate(rot, expand=True)
+    return img
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     PDF_DIR.mkdir(parents=True, exist_ok=True)
-    cdir = _ensure_release_cache()
 
     queue = json.loads(urllib.request.urlopen(QUEUE_URL, timeout=20).read().decode("utf-8"))
     url_map = {item["stem"]: item["url"] for item in queue if "stem" in item and "url" in item}
+    rest = [
+        item["stem"]
+        for item in queue
+        if item.get("stem", "").startswith("202412")
+        and item["stem"] not in DONE_V5
+        and item["stem"] not in PRIORITY_STEMS
+    ]
+    stems = [s for s in PRIORITY_STEMS if s in url_map] + rest
 
-    notify(f"GPU v5 full-page glm-ocr started for {len(TARGET_STEMS)} stems", title="GPU Worker Start")
+    notify(f"GPU v7 full-page 180-DPI auto-rot started: {len(stems)} 202412* PDFs queued", title="GPU Worker Start")
     done_count = 0
-    for stem in TARGET_STEMS:
+    for stem in stems:
         out_json = OUT_DIR / f"{stem}_pages.json"
         if out_json.exists():
             _export_to_ntfy(stem, out_json)
             continue
         url = url_map.get(stem)
-        csv_p = cdir / f"{stem}_partial_booths.csv"
-        if not url or not csv_p.exists():
+        if not url:
             continue
-        with csv_p.open(encoding="utf-8") as fh:
-            hdr = next(csv.reader(fh))
-        num_cands = len([
-            c for c in hdr
-            if c not in ("serial_no", "polling_station", "total_valid_votes", "rejected_votes", "nota", "total_votes", "tendered_votes")
-        ])
-
         pdf_p = PDF_DIR / f"{stem}.pdf"
         if not pdf_p.exists():
-            urllib.request.urlretrieve(url, pdf_p)
+            try:
+                urllib.request.urlretrieve(url, pdf_p)
+            except Exception as e:
+                print(f"Download error {stem}: {e}", flush=True)
+                continue
 
         t0 = time.time()
         doc = fitz.open(str(pdf_p))
+        best_rot = 0
+        num_cands = None
+        first_html = ""
+        for rot in (0, 90, 270):
+            img0 = _render_rot(doc[0], rot)
+            try:
+                h0 = _ask_glm_ocr_page(img0)
+            except Exception:
+                h0 = ""
+            nc = _infer_num_cands(h0)
+            if nc is not None:
+                best_rot = rot
+                num_cands = nc
+                first_html = h0
+                break
+
+        if num_cands is None:
+            payload = {"stem": stem, "num_pages": len(doc), "num_cands": None, "verified_booths": [], "summary_candidates": []}
+            out_json.write_text(json.dumps(payload), encoding="utf-8")
+            done_count += 1
+            notify(f"{stem} ({len(doc)}p): skipped (0 verified rows on p1 at 0/90/270)", title="GPU v7 Skip")
+            continue
+
         all_verified = []
-        seen_keys = set()
         summary_candidates = []
         for pno in range(len(doc)):
-            pix = doc[pno].get_pixmap(dpi=250)
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            h = img.height
-            # Slice into 4 overlapping horizontal bands (~6-8 rows each) so glm-ocr never truncates
-            step = max(1, h // 4)
-            ov = max(40, h // 16)
-            bands = []
-            for bi in range(4):
-                y0 = max(0, bi * step - (ov if bi > 0 else 0))
-                y1 = min(h, (bi + 1) * step + (ov if bi < 3 else 0))
-                bands.append(img.crop((0, y0, img.width, y1)))
-
-            for bi, band in enumerate(bands):
+            html = first_html if pno == 0 else ""
+            if not html:
+                img = _render_rot(doc[pno], best_rot)
                 try:
-                    html = _ask_glm_ocr_page(band)
+                    html = _ask_glm_ocr_page(img)
                 except Exception as e:
                     html = f"ERR:{e}"
-                vrows, orows = _parse_tr_rows(html, num_cands)
-                for vr in vrows:
-                    key = tuple(vr["vals"])
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                    vr["page"] = pno + 1
-                    if vr["vals"][-5] <= 3000:
-                        all_verified.append(vr)
-                    else:
-                        summary_candidates.append(vr)
-                for orow in orows:
-                    lbl_l = orow["label"].lower()
-                    if any(k in lbl_l for k in ("total", "evm", "postal", "polled")):
-                        orow["page"] = pno + 1
-                        summary_candidates.append(orow)
-                if done_count == 0 and pno == 0 and bi == 1:
-                    notify(f"{stem} p1b2: {len(vrows)} verified, {len(orows)} other | {html[:240]}", title="GPU Band Sample")
+            vrows, orows = _parse_tr_rows(html, num_cands)
+            for vr in vrows:
+                vr["page"] = pno + 1
+                if vr["vals"][-5] <= 3000:
+                    all_verified.append(vr)
+                else:
+                    summary_candidates.append(vr)
+            for orow in orows:
+                lbl_l = orow["label"].lower()
+                if any(k in lbl_l for k in ("total", "evm", "postal", "polled")):
+                    orow["page"] = pno + 1
+                    summary_candidates.append(orow)
 
         payload = {
             "stem": stem,
+            "rot": best_rot,
             "num_pages": len(doc),
             "num_cands": num_cands,
             "verified_booths": all_verified,
@@ -230,11 +253,11 @@ def main() -> None:
         out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         _export_to_ntfy(stem, out_json)
         done_count += 1
-        msg = f"{stem} ({len(doc)}p): {len(all_verified)} verified booths, {len(summary_candidates)} summaries in {time.time() - t0:.1f}s"
+        msg = f"{stem} ({len(doc)}p, rot={best_rot}, cands={num_cands}): {len(all_verified)} verified booths, {len(summary_candidates)} summaries in {time.time() - t0:.1f}s"
         print(msg, flush=True)
-        notify(msg, title="GPU Page Progress")
+        notify(msg, title="GPU v7 Progress")
 
-    notify(f"Full-page v5 batch complete: {done_count} PDFs", title="GPU Worker Idle")
+    notify(f"Full-page v7 batch complete: {done_count} PDFs", title="GPU Worker Idle")
 
 
 if __name__ == "__main__":
