@@ -14,7 +14,7 @@ from huggingface_hub import HfApi, hf_hub_download
 HF_REPO = "daarshnicsanjeev/mh-delimitation-checkpoints"
 RELEASE_URL = "https://github.com/daarshnicsanjeev/delimitation/releases/download/form20-partials-le80/partials_le80.tar.gz"
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-gpu-sanjeev-7741")
-OUT_DIR = Path("/kaggle/working/gpu_recovered")
+OUT_DIR = Path("/kaggle/working/gpu_recovered_v2")
 CACHE_DIR = Path("/kaggle/working/partials_le80")
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
@@ -32,21 +32,57 @@ def notify(msg: str, title: str = "GPU Worker") -> None:
         pass
 
 
-def ask_ollama_strip(png_path: Path, num_cands: int, model: str) -> list[int] | None:
-    b64 = base64.b64encode(png_path.read_bytes()).decode("ascii")
-    prompt = (
-        f"This is a single row from an Indian Election Form 20 table. "
-        f"Skip the first two columns (Serial No. and Polling Station). "
-        f"Extract ALL {num_cands + 5} integer values from left to right: "
-        f"{num_cands} candidate votes, then total_valid_votes, rejected_votes, nota, total_votes, tendered_votes. "
-        f"Return ONLY a JSON array of {num_cands + 5} integers."
+def _check_row_math(vals: list[int], num_cands: int) -> bool:
+    return (
+        len(vals) == num_cands + 5
+        and sum(vals[:num_cands]) == vals[-5]
+        and vals[-5] + vals[-4] + vals[-3] == vals[-2]
     )
-    body = {
-        "model": model,
-        "stream": False,
-        "options": {"temperature": 0.0, "num_predict": 512},
-        "messages": [{"role": "user", "content": prompt, "images": [b64]}],
-    }
+
+
+def _extract_tail_ints(txt: str, need: int) -> list[int] | None:
+    m = re.search(r"\[[\d,\s]+\]", txt)
+    if m:
+        try:
+            vals = [int(x) for x in json.loads(m.group(0))]
+            if len(vals) == need:
+                return vals
+            if len(vals) > need:
+                return vals[-need:]
+        except Exception:
+            pass
+    nums = [int(x) for x in re.findall(r"\b\d+\b", txt)]
+    if len(nums) >= need:
+        return nums[-need:]
+    return None
+
+
+def ask_ollama_strip(png_path: Path, num_cands: int, model: str) -> tuple[list[int] | None, str]:
+    b64 = base64.b64encode(png_path.read_bytes()).decode("ascii")
+    need = num_cands + 5
+    if model == "glm-ocr":
+        prompt = "Table Recognition:"
+        body = {
+            "model": model,
+            "stream": False,
+            "options": {"temperature": 0.0, "num_predict": 512},
+            "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+        }
+    else:
+        prompt = (
+            f"This is one horizontal row from an Indian Election Form 20 table. "
+            f"Ignore the first two columns (Serial No. and Polling Station Name). "
+            f"Read the remaining {need} integer vote columns from left to right: "
+            f"{num_cands} candidate votes, total_valid_votes, rejected_votes, nota, total_votes, tendered_votes. "
+            f"Return ONLY a JSON array of {need} integers."
+        )
+        body = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0.0, "num_predict": 512},
+            "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+        }
     req = urllib.request.Request(
         OLLAMA_URL,
         data=json.dumps(body).encode("utf-8"),
@@ -54,15 +90,7 @@ def ask_ollama_strip(png_path: Path, num_cands: int, model: str) -> list[int] | 
     )
     resp = json.loads(urllib.request.urlopen(req, timeout=120).read().decode("utf-8"))
     txt = resp.get("message", {}).get("content", "")
-    m = re.search(r"\[[\d,\s]+\]", txt)
-    if not m:
-        return None
-    vals = json.loads(m.group(0))
-    if len(vals) != num_cands + 5:
-        return None
-    if sum(vals[:num_cands]) == vals[-5] and vals[-5] + vals[-4] + vals[-3] == vals[-2]:
-        return vals
-    return None
+    return _extract_tail_ints(txt, need), txt
 
 
 def _ensure_release_cache() -> Path:
@@ -129,20 +157,44 @@ def main() -> None:
             c for c in hdr
             if c not in ("serial_no", "polling_station", "total_valid_votes", "rejected_votes", "nota", "total_votes", "tendered_votes")
         ])
-        res = {}
+        verified = {}
+        guesses = {}
         t0 = time.time()
-        for lp in strip_paths:
-            vals = None
-            for model in ("glm-ocr", "qwen3-vl:8b"):
-                try:
-                    vals = ask_ollama_strip(lp, num_cands, model)
-                except Exception:
-                    vals = None
-                if vals is not None:
-                    break
-            if vals:
-                res[lp.name] = vals
-        out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        pending = []
+        sample_sent = False
+        for idx, lp in enumerate(strip_paths, 1):
+            try:
+                vals, raw = ask_ollama_strip(lp, num_cands, "glm-ocr")
+            except Exception as e:
+                vals, raw = None, f"ERR:{e}"
+            if done_count == 0 and idx == 1 and not sample_sent:
+                notify(f"{lp.name} glm-ocr: {raw[:400]}", title="GPU Sample")
+            if vals and _check_row_math(vals, num_cands):
+                verified[lp.name] = vals
+            else:
+                if vals:
+                    guesses[lp.name] = {"model": "glm-ocr", "vals": vals}
+                pending.append(lp)
+            if idx % 15 == 0:
+                notify(f"{stem} glm-ocr {idx}/{len(strip_paths)} (verified={len(verified)})", title="GPU Strip Heartbeat")
+
+        for idx, lp in enumerate(pending, 1):
+            try:
+                vals, raw = ask_ollama_strip(lp, num_cands, "qwen3-vl:8b")
+            except Exception as e:
+                vals, raw = None, f"ERR:{e}"
+            if done_count == 0 and idx == 1 and not sample_sent:
+                notify(f"{lp.name} qwen3-vl: {raw[:400]}", title="GPU Sample")
+                sample_sent = True
+            if vals and _check_row_math(vals, num_cands):
+                verified[lp.name] = vals
+            elif vals:
+                guesses[lp.name] = {"model": "qwen3-vl:8b", "vals": vals}
+            if idx % 15 == 0:
+                notify(f"{stem} qwen3-vl {idx}/{len(pending)} (verified={len(verified)})", title="GPU Strip Heartbeat")
+
+        out_payload = {"verified": verified, "guesses": guesses, "total_strips": len(strip_paths)}
+        out_json.write_text(json.dumps(out_payload, indent=2), encoding="utf-8")
         if api is not None:
             try:
                 api.upload_file(
@@ -154,7 +206,7 @@ def main() -> None:
             except Exception as e:
                 print(f"HF upload warning for {stem}: {e}", flush=True)
         done_count += 1
-        msg = f"{stem}: {len(res)}/{len(strip_paths)} strips verified Gate-1 row math in {time.time() - t0:.1f}s"
+        msg = f"{stem}: {len(verified)}/{len(strip_paths)} verified, {len(guesses)} guesses in {time.time() - t0:.1f}s"
         print(msg, flush=True)
         notify(msg, title="GPU Strip Progress")
 
