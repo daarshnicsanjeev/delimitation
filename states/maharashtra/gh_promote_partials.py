@@ -939,6 +939,13 @@ def _process_partial_stem(
     ocr = RapidOCR()
     rec = ggr._RecLatinONNX(ggr._find_ocria_dir())
 
+    ollama_verified: dict[str, list[int]] = {}
+    try:
+        ol_local = Path(api.hf_hub_download(HF_REPO_ID, f"maharashtra/ollama_recovered/{stem}_ollama.json", repo_type="dataset"))
+        ollama_verified = json.loads(ol_local.read_text(encoding="utf-8")).get("verified", {})
+    except Exception:  # noqa: BLE001
+        pass
+
     # Repair any bad rows via their cropped PNGs
     repaired_map: dict[int, BoothVoteRow] = {}
     for item in bad_list:
@@ -952,6 +959,10 @@ def _process_partial_stem(
         if _is_non_booth_strip(png_local, ocr):
             continue
         fixed = _repair_strip_row(png_local, len(cand_names), True, rec, ocr)
+        if fixed is None:
+            ov = ollama_verified.get(f"{stem}_bad_{idx}_{sr}.png")
+            if isinstance(ov, list) and len(ov) == len(cand_names) + 5:
+                fixed = [int(x) for x in ov]
         if fixed is None:
             if int(item.get("total_valid_votes") or 0) > 3000:
                 continue
