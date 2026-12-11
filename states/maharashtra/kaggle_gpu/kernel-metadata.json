@@ -1,0 +1,17 @@
+{
+  "id": "sanjeevchaodhari/maharashtra-form-20-ollama-gpu",
+  "title": "Maharashtra Form 20 Ollama GPU",
+  "code_file": "run_form20_ollama_gpu.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": []
+}
