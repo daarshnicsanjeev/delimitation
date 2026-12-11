@@ -1,27 +1,47 @@
-"""Hot-reloadable worker executed inside the Kaggle TPU VM against local GLM-5.3-Flash (:8000)."""
+"""Hot-reloadable TPU worker executed inside the Kaggle TPU VM against local GLM-5.3-Flash (:8000)."""
 import base64
-import csv
+import io
 import json
 import os
 import re
-import tarfile
+import subprocess
+import sys
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 
-from huggingface_hub import HfApi, hf_hub_download
+try:
+    import fitz
+except ImportError:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pymupdf"])
+    import fitz
 
-HF_REPO = "daarshnicsanjeev/mh-delimitation-checkpoints"
-RELEASE_URL = "https://github.com/daarshnicsanjeev/delimitation/releases/download/form20-partials-le80/partials_le80.tar.gz"
+from PIL import Image
+
+QUEUE_URL = "https://raw.githubusercontent.com/daarshnicsanjeev/delimitation/main/states/maharashtra/pending_queue.json"
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-tpu-sanjeev-7741")
-OUT_DIR = Path("/kaggle/working/glm53_recovered")
-CACHE_DIR = Path("/kaggle/working/partials_le80")
+DATA_NTFY_TOPIC = os.getenv("DATA_NTFY_TOPIC", "mh-delim-tpu-data-sanjeev-7741")
+OUT_DIR = Path("/kaggle/working/glm53_pages")
+PDF_DIR = Path("/kaggle/working/pdfs")
+LLM_URL = "http://127.0.0.1:8000/v1/chat/completions"
+
+PRIORITY_STEMS = [
+    "2024122315-1",
+    "2024122388",
+    "2024122356",
+    "2024122319-1",
+    "2024122465",
+    "2024121952",
+    "2024121983",
+]
+DONE_STEMS = {"2024122013"}
 
 
-def notify(msg: str, title: str = "TPU Worker") -> None:
+def notify(msg: str, title: str = "TPU Worker", topic: str | None = None) -> None:
     try:
         req = urllib.request.Request(
-            f"https://ntfy.sh/{NTFY_TOPIC}",
+            f"https://ntfy.sh/{topic or NTFY_TOPIC}",
             data=msg.encode("utf-8")[:3800],
             headers={"Title": title},
             method="POST",
@@ -31,19 +51,103 @@ def notify(msg: str, title: str = "TPU Worker") -> None:
         pass
 
 
-def ask_glm_strip(png_path: Path, num_cands: int) -> list[int] | None:
-    b64 = base64.b64encode(png_path.read_bytes()).decode("ascii")
+def _export_to_ntfy(stem: str, out_json: Path) -> None:
+    flag = out_json.with_suffix(".json.exported")
+    if flag.exists() or not out_json.exists():
+        return
+    raw = out_json.read_bytes()
+    b64 = base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
+    chunk_sz = 2800
+    chunks = [b64[i : i + chunk_sz] for i in range(0, len(b64), chunk_sz)] or [""]
+    for i, ch in enumerate(chunks, 1):
+        notify(ch, title=f"TPU_PAGES:{stem}:{i}/{len(chunks)}", topic=DATA_NTFY_TOPIC)
+        time.sleep(0.25)
+    flag.write_text("ok", encoding="utf-8")
+
+
+def _check_row_math(vals: list[int], num_cands: int) -> bool:
+    return (
+        len(vals) == num_cands + 5
+        and sum(vals[:num_cands]) == vals[-5]
+        and vals[-5] + vals[-4] + vals[-3] == vals[-2]
+    )
+
+
+def _parse_rows_any(txt: str, num_cands: int) -> tuple[list[dict], list[dict]]:
+    """Parse Gate-1-valid rows from HTML tables, JSON arrays, or markdown lines."""
+    need = num_cands + 5
+    verified_rows = []
+    other_rows = []
+
+    if "<tr" in txt.lower():
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", txt, flags=re.I | re.S):
+            cells_raw = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr, flags=re.I | re.S)
+            texts = [re.sub(r"<[^>]+>", "", c).strip() for c in cells_raw]
+            if not texts:
+                continue
+            nums = []
+            for s in texts:
+                sc = s.replace(",", "").strip()
+                if not sc or sc in ("-", "—", "–", "nil", "NA", "N/A", "."):
+                    nums.append(0)
+                else:
+                    m_num = re.search(r"\d+", sc)
+                    nums.append(int(m_num.group(0)) if m_num else None)
+            int_vals = [x if x is not None else 0 for x in nums]
+            matched = None
+            cands = []
+            if len(int_vals) >= need:
+                cands.append(int_vals[-need:])
+                if len(int_vals) >= need + 2:
+                    cands.append(int_vals[2 : 2 + need])
+                    cands.append(int_vals[1 : 1 + need])
+            if len(int_vals) == need - 1:
+                cands.append(int_vals + [0])
+            for cand in cands:
+                if _check_row_math(cand, num_cands) and cand[-5] > 0:
+                    matched = cand
+                    break
+            lbl = " ".join(texts[:2])[:80]
+            if matched:
+                verified_rows.append({"label": lbl, "vals": matched})
+            else:
+                other_rows.append({"label": lbl, "texts": texts[: need + 3]})
+        return verified_rows, other_rows
+
+    for line in txt.splitlines():
+        nums = [int(x.replace(",", "")) for x in re.findall(r"\b\d[\d,]*\b", line)]
+        if len(nums) >= need:
+            for cand in (nums[-need:], nums[2 : 2 + need] if len(nums) >= need + 2 else []):
+                if cand and _check_row_math(cand, num_cands) and cand[-5] > 0:
+                    verified_rows.append({"label": line[:40], "vals": cand})
+                    break
+    return verified_rows, other_rows
+
+
+def _infer_num_cands(txt: str) -> int | None:
+    best_nc, best_hits = None, 0
+    for nc in range(4, 36):
+        vrows, _ = _parse_rows_any(txt, nc)
+        hits = sum(1 for r in vrows if r["vals"][-5] <= 3000)
+        if hits > best_hits:
+            best_hits = hits
+            best_nc = nc
+    return best_nc if best_hits >= 2 else None
+
+
+def _ask_glm53_page(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     prompt = (
-        f"This is a single row from an Indian Election Form 20 table. "
-        f"Skip the first two columns (Serial No. and Polling Station). "
-        f"Extract ALL {num_cands + 5} integer values from left to right: "
-        f"{num_cands} candidate votes, then total_valid_votes, rejected_votes, nota, total_votes, tendered_votes. "
-        f"Return ONLY a JSON array of {num_cands + 5} integers."
+        "Extract the complete Indian Election Form 20 table from this page as an HTML <table> "
+        "(preserving every row and every column, using 0 or empty <td></td> for blank/dash cells). "
+        "Include all booth rows and any summary rows (Total EVM Votes, Total Postal Ballot Votes, Total Votes Polled)."
     )
     body = {
         "model": "glm-5.3-flash",
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": 4096,
         "messages": [{
             "role": "user",
             "content": [
@@ -53,110 +157,128 @@ def ask_glm_strip(png_path: Path, num_cands: int) -> list[int] | None:
         }],
     }
     req = urllib.request.Request(
-        "http://127.0.0.1:8000/v1/chat/completions",
+        LLM_URL,
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    resp = json.loads(urllib.request.urlopen(req, timeout=120).read().decode("utf-8"))
-    txt = resp["choices"][0]["message"]["content"]
-    m = re.search(r"\[[\d,\s]+\]", txt)
-    if not m:
-        return None
-    vals = json.loads(m.group(0))
-    if len(vals) != num_cands + 5:
-        return None
-    if sum(vals[:num_cands]) == vals[-5] and vals[-5] + vals[-4] + vals[-3] == vals[-2]:
-        return vals
-    return None
+    resp = json.loads(urllib.request.urlopen(req, timeout=180).read().decode("utf-8"))
+    return resp["choices"][0]["message"]["content"]
 
 
-def _ensure_release_cache() -> Path:
-    if not (CACHE_DIR / "_done.flag").exists():
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tar_p = CACHE_DIR / "partials_le80.tar.gz"
-        urllib.request.urlretrieve(RELEASE_URL, tar_p)
-        with tarfile.open(tar_p, "r:gz") as tf:
-            tf.extractall(CACHE_DIR)
-        tar_p.unlink(missing_ok=True)
-        (CACHE_DIR / "_done.flag").write_text("ok", encoding="utf-8")
-    return CACHE_DIR
+def _render_rot(page: "fitz.Page", rot: int, dpi: int = 180) -> Image.Image:
+    pix = page.get_pixmap(dpi=dpi)
+    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    if rot:
+        img = img.rotate(rot, expand=True)
+    return img
 
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    hf_token = os.getenv("HF_TOKEN") or None
-    api = HfApi(token=hf_token) if hf_token else None
+    PDF_DIR.mkdir(parents=True, exist_ok=True)
 
-    if api is not None:
-        files = api.list_repo_files(HF_REPO, repo_type="dataset")
-        passed = {
-            f.split("/")[-1].replace("_booths.csv", "")
-            for f in files
-            if f.startswith("maharashtra/form20/") and f.endswith("_booths.csv")
-        }
-        partials = sorted(
-            {
-                f.split("/")[-1].replace("_discrepancies.json", "")
-                for f in files
-                if f.startswith("maharashtra/form20_partial/") and f.endswith("_discrepancies.json")
-            }
-            - passed
-        )
-        source = "hf"
-    else:
-        cdir = _ensure_release_cache()
-        partials = sorted(p.name.replace("_discrepancies.json", "") for p in cdir.glob("*_discrepancies.json"))
-        files = []
-        source = "github_release"
+    queue = json.loads(urllib.request.urlopen(QUEUE_URL, timeout=20).read().decode("utf-8"))
+    url_map = {item["stem"]: item["url"] for item in queue if "stem" in item and "url" in item}
+    rest = list(reversed([
+        item["stem"]
+        for item in queue
+        if item.get("stem", "").startswith("202412")
+        and item["stem"] not in DONE_STEMS
+        and item["stem"] not in PRIORITY_STEMS
+    ]))
+    stems = [s for s in PRIORITY_STEMS if s in url_map] + rest
 
-    notify(f"TPU worker started ({source}): {len(partials)} partials queued", title="TPU Worker Start")
-
+    notify(f"TPU worker v2 started: {len(stems)} 202412* PDFs queued (reverse order)", title="TPU Worker Start")
     done_count = 0
-    for stem in partials:
-        out_json = OUT_DIR / f"{stem}_glm53.json"
+    sample_sent = False
+
+    for stem in stems:
+        out_json = OUT_DIR / f"{stem}_pages.json"
         if out_json.exists():
+            _export_to_ntfy(stem, out_json)
             continue
-        if source == "hf":
-            strips = [f for f in files if f.startswith(f"maharashtra/form20_partial/{stem}_bad_") and f.endswith(".png")]
-            if not strips or len(strips) > 80:
-                continue
-            csv_p = Path(hf_hub_download(HF_REPO, f"maharashtra/form20_partial/{stem}_partial_booths.csv", repo_type="dataset"))
-            strip_paths = [Path(hf_hub_download(HF_REPO, sf, repo_type="dataset")) for sf in strips]
-        else:
-            strip_paths = sorted(CACHE_DIR.glob(f"{stem}_bad_*.png"))
-            csv_p = CACHE_DIR / f"{stem}_partial_booths.csv"
-            if not strip_paths or not csv_p.exists():
-                continue
-
-        with csv_p.open(encoding="utf-8") as fh:
-            hdr = next(csv.reader(fh))
-        num_cands = len([
-            c for c in hdr
-            if c not in ("serial_no", "polling_station", "total_valid_votes", "rejected_votes", "nota", "total_votes", "tendered_votes")
-        ])
-        res = {}
-        t0 = time.time()
-        for lp in strip_paths:
-            vals = ask_glm_strip(lp, num_cands)
-            if vals:
-                res[lp.name] = vals
-        out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
-        if api is not None:
+        url = url_map.get(stem)
+        if not url:
+            continue
+        pdf_p = PDF_DIR / f"{stem}.pdf"
+        if not pdf_p.exists():
             try:
-                api.upload_file(
-                    path_or_fileobj=str(out_json),
-                    path_in_repo=f"maharashtra/glm53_recovered/{stem}_glm53.json",
-                    repo_id=HF_REPO,
-                    repo_type="dataset",
-                )
+                urllib.request.urlretrieve(url, pdf_p)
             except Exception as e:
-                print(f"HF upload warning for {stem}: {e}", flush=True)
-        done_count += 1
-        msg = f"{stem}: {len(res)}/{len(strip_paths)} strips verified Gate-1 row math in {time.time() - t0:.1f}s"
-        print(msg, flush=True)
-        notify(msg, title="TPU Strip Progress")
+                print(f"Download error {stem}: {e}", flush=True)
+                continue
 
-    notify(f"Batch complete: processed {done_count} partials", title="TPU Worker Idle")
+        t0 = time.time()
+        doc = fitz.open(str(pdf_p))
+        best_rot = 0
+        num_cands = None
+        first_txt = ""
+        for rot in (0, 90, 270):
+            img0 = _render_rot(doc[0], rot)
+            try:
+                h0 = _ask_glm53_page(img0)
+            except Exception as e:
+                h0 = f"ERR:{e}"
+                if not sample_sent:
+                    notify(f"{stem} p1 rot={rot} error: {h0[:300]}", title="TPU Sample Error")
+                    sample_sent = True
+                break
+            if not sample_sent:
+                notify(f"{stem} p1 rot={rot}: {h0[:300]}", title="TPU Sample")
+                sample_sent = True
+            nc = _infer_num_cands(h0)
+            if nc is not None:
+                best_rot = rot
+                num_cands = nc
+                first_txt = h0
+                break
+
+        if num_cands is None:
+            payload = {"stem": stem, "num_pages": len(doc), "num_cands": None, "verified_booths": [], "summary_candidates": []}
+            out_json.write_text(json.dumps(payload), encoding="utf-8")
+            done_count += 1
+            notify(f"{stem} ({len(doc)}p): skipped (0 verified rows on p1)", title="TPU v2 Skip")
+            continue
+
+        all_verified = []
+        summary_candidates = []
+        for pno in range(len(doc)):
+            txt = first_txt if pno == 0 else ""
+            if not txt:
+                img = _render_rot(doc[pno], best_rot)
+                try:
+                    txt = _ask_glm53_page(img)
+                except Exception as e:
+                    txt = f"ERR:{e}"
+            vrows, orows = _parse_rows_any(txt, num_cands)
+            for vr in vrows:
+                vr["page"] = pno + 1
+                if vr["vals"][-5] <= 3000:
+                    all_verified.append(vr)
+                else:
+                    summary_candidates.append(vr)
+            for orow in orows:
+                lbl_l = orow["label"].lower()
+                if any(k in lbl_l for k in ("total", "evm", "postal", "polled")):
+                    orow["page"] = pno + 1
+                    summary_candidates.append(orow)
+
+        payload = {
+            "stem": stem,
+            "rot": best_rot,
+            "num_pages": len(doc),
+            "num_cands": num_cands,
+            "verified_booths": all_verified,
+            "summary_candidates": summary_candidates,
+        }
+        out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _export_to_ntfy(stem, out_json)
+        done_count += 1
+        msg = f"{stem} ({len(doc)}p, rot={best_rot}, cands={num_cands}): {len(all_verified)} verified booths, {len(summary_candidates)} summaries in {time.time() - t0:.1f}s"
+        print(msg, flush=True)
+        notify(msg, title="TPU Page Progress")
+
+    notify(f"Batch complete: processed {done_count} PDFs", title="TPU Worker Idle")
 
 
 if __name__ == "__main__":
