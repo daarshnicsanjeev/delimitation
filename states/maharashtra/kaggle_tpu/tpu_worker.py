@@ -32,10 +32,56 @@ PRIORITY_STEMS = [
     "2024122356",
     "2024122319-1",
     "2024122465",
-    "2024121952",
     "2024121983",
 ]
-DONE_STEMS = {"2024122013"}
+DONE_STEMS = {
+    "2018022715-3", "2018022719", "2018022722", "2018022742-1", "2018022746-1",
+    "2018022746-2", "2018022755", "2018022763-2", "2018022774-2", "2018022775",
+    "2018022789-1", "20191031100", "2019103111", "2019103120", "2019103120-1",
+    "2019103127", "2019103127-1", "2019103130", "2019103159", "2019103165",
+    "2019103188", "2019103191", "2019103196", "2024060521", "2024060526",
+    "2024060528", "2024060537", "2024060538", "2024060543", "2024060544",
+    "2024060561", "2024060571", "2024060572", "2024060576", "2024060582",
+    "2024060584", "2024060586", "2024112930", "2024112931", "2024112932",
+    "2024112948", "2024112951", "2024112954", "2024112960", "2024112983",
+    "2024112985", "2024112991", "2024112996", "2024112998", "2024121910",
+    "2024121912", "2024121913", "2024121915", "2024121916", "2024121919",
+    "2024121926", "2024121926-1", "2024121929", "2024121932", "2024121934",
+    "2024121936", "2024121943", "2024121945", "2024121948", "2024121952",
+    "2024121954", "2024121955", "2024121957", "2024121958", "2024121962",
+    "2024121971", "2024121977", "2024121978", "2024121980", "2024121986",
+    "2024121987", "20241220100", "2024122013", "2024122015", "2024122017",
+    "2024122018", "2024122020", "2024122027", "2024122029", "2024122035",
+    "2024122037", "2024122039", "2024122040", "2024122045", "2024122046",
+    "2024122047", "2024122048", "2024122051", "2024122054-1", "2024122061",
+    "2024122062", "2024122067", "2024122070", "2024122073", "2024122077",
+    "2024122080", "2024122082", "2024122082-1", "2024122082-2", "2024122084",
+    "2024122089", "2024122090", "2024122091", "2024122092", "2024122310",
+    "2024122311", "2024122312", "2024122314", "2024122318", "2024122330",
+    "2024122331", "2024122336", "2024122339", "2024122341-1", "2024122342",
+    "2024122343", "2024122365", "2024122367", "2024122368", "2024122370",
+    "2024122372-1", "2024122377", "2024122381", "2024122385", "2024122392",
+    "2024122417", "2024122420", "2024122427", "2024122428", "2024122431",
+    "2024122447", "2024122448", "2024122462", "2024122469", "2024122477",
+    "2025020397",
+}
+NON_BOOTH_RE = re.compile(
+    r"^(table|round|total|postal|progressive|brought|cumulative|no\.?\s*of\s*votes|votes\s*recorded|evm)",
+    re.I,
+)
+
+
+def _fetch_hf_done_stems() -> set[str]:
+    try:
+        url = "https://huggingface.co/api/datasets/daarshnicsanjeev/mh-delimitation-checkpoints/tree/main/maharashtra/form20?limit=1000"
+        items = json.loads(urllib.request.urlopen(url, timeout=15).read().decode("utf-8"))
+        return {
+            it["path"].split("/")[-1].replace("_booths.csv", "")
+            for it in items
+            if it.get("path", "").endswith("_booths.csv")
+        }
+    except Exception:
+        return set()
 
 
 def notify(msg: str, title: str = "TPU Worker", topic: str | None = None) -> None:
@@ -104,11 +150,11 @@ def _parse_rows_any(txt: str, num_cands: int) -> tuple[list[dict], list[dict]]:
             if len(int_vals) == need - 1:
                 cands.append(int_vals + [0])
             for cand in cands:
-                if _check_row_math(cand, num_cands) and cand[-5] > 0:
+                if _check_row_math(cand, num_cands) and cand[-5] >= 0:
                     matched = cand
                     break
             lbl = " ".join(texts[:2])[:80]
-            if matched:
+            if matched and not NON_BOOTH_RE.match(lbl.strip()):
                 verified_rows.append({"label": lbl, "vals": matched})
             else:
                 other_rows.append({"label": lbl, "texts": texts[: need + 3]})
@@ -118,7 +164,7 @@ def _parse_rows_any(txt: str, num_cands: int) -> tuple[list[dict], list[dict]]:
         nums = [int(x.replace(",", "")) for x in re.findall(r"\b\d[\d,]*\b", line)]
         if len(nums) >= need:
             for cand in (nums[-need:], nums[2 : 2 + need] if len(nums) >= need + 2 else []):
-                if cand and _check_row_math(cand, num_cands) and cand[-5] > 0:
+                if cand and _check_row_math(cand, num_cands) and cand[-5] >= 0 and not NON_BOOTH_RE.match(line.strip()):
                     verified_rows.append({"label": line[:40], "vals": cand})
                     break
     return verified_rows, other_rows
@@ -177,18 +223,19 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     PDF_DIR.mkdir(parents=True, exist_ok=True)
 
+    done_all = DONE_STEMS | _fetch_hf_done_stems()
     queue = json.loads(urllib.request.urlopen(QUEUE_URL, timeout=20).read().decode("utf-8"))
     url_map = {item["stem"]: item["url"] for item in queue if "stem" in item and "url" in item}
-    rest = list(reversed([
+    rest = [
         item["stem"]
         for item in queue
         if item.get("stem", "").startswith("202412")
-        and item["stem"] not in DONE_STEMS
+        and item["stem"] not in done_all
         and item["stem"] not in PRIORITY_STEMS
-    ]))
-    stems = [s for s in PRIORITY_STEMS if s in url_map] + rest
+    ]
+    stems = [s for s in PRIORITY_STEMS if s in url_map and s not in done_all] + rest
 
-    notify(f"TPU worker v2 started: {len(stems)} 202412* PDFs queued (reverse order)", title="TPU Worker Start")
+    notify(f"TPU worker v3 started: {len(stems)} 202412* PDFs queued (skip={len(done_all)})", title="TPU Worker Start")
     done_count = 0
     sample_sent = False
 
@@ -203,7 +250,8 @@ def main() -> None:
         pdf_p = PDF_DIR / f"{stem}.pdf"
         if not pdf_p.exists():
             try:
-                urllib.request.urlretrieve(url, pdf_p)
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                pdf_p.write_bytes(urllib.request.urlopen(req, timeout=30).read())
             except Exception as e:
                 print(f"Download error {stem}: {e}", flush=True)
                 continue
@@ -259,7 +307,7 @@ def main() -> None:
                     summary_candidates.append(vr)
             for orow in orows:
                 lbl_l = orow["label"].lower()
-                if any(k in lbl_l for k in ("total", "evm", "postal", "polled")):
+                if any(k in lbl_l for k in ("total", "evm", "postal", "polled", "polling", "recorded", "ballot", "nota")):
                     orow["page"] = pno + 1
                     summary_candidates.append(orow)
 
