@@ -35,7 +35,7 @@ NON_BOOTH_RE = re.compile(
 SKIP_STEMS = {
     "2024121910", "2024121912", "2024121913", "2024121915", "2024121916", "2024121919",
     "2024121922", "2024121926", "2024121926-1", "2024121929", "2024121932", "2024121934",
-    "2024121936", "2024121937", "2024121943", "2024121945", "2024121948", "2024121954",
+    "2024121936", "2024121937", "2024121943", "2024121945", "2024121948", "2024121952", "2024121954",
     "2024121955", "2024121957", "2024121958", "2024121962", "2024121966", "2024121971",
     "2024121974", "2024121977", "2024121978", "2024121980", "2024121984", "2024121986",
     "2024121987", "2024121990", "2024121992", "2024121993", "2024121996", "2024121998",
@@ -181,20 +181,27 @@ def _render_rot(page: "fitz.Page", rot: int, dpi: int = 180) -> Image.Image:
     return img
 
 
+def _hf_promoted_stems() -> set[str]:
+    try:
+        from huggingface_hub import HfApi
+        files = HfApi().list_repo_files("daarshnicsanjeev/mh-delimitation-checkpoints", repo_type="dataset")
+        return {f.rsplit("/", 1)[-1].replace("_booths.csv", "") for f in files if f.startswith("maharashtra/form20/") and f.endswith("_booths.csv")}
+    except Exception:
+        return set()
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     PDF_DIR.mkdir(parents=True, exist_ok=True)
 
+    skip = SKIP_STEMS | _hf_promoted_stems()
     queue = json.loads(urllib.request.urlopen(QUEUE_URL, timeout=20).read().decode("utf-8"))
     url_map = {item["stem"]: item["url"] for item in queue if "stem" in item and "url" in item}
-    stems = [
-        item["stem"]
-        for item in queue
-        if item.get("stem", "").startswith("202412")
-        and item["stem"] not in SKIP_STEMS
-    ]
+    stems_202412 = [item["stem"] for item in queue if item.get("stem", "").startswith("202412") and item["stem"] not in skip]
+    stems_other = [item["stem"] for item in queue if not item.get("stem", "").startswith("202412") and item["stem"] not in skip]
+    stems = stems_202412 + stems_other
 
-    notify(f"GPU v8 started: {len(stems)} remaining 202412* PDFs queued", title="GPU Worker Start")
+    notify(f"GPU v8 started: {len(stems)} remaining PDFs queued ({len(stems_202412)} 202412* + {len(stems_other)} other)", title="GPU Worker Start")
     done_count = 0
     for stem in stems:
         out_json = OUT_DIR / f"{stem}_pages.json"
