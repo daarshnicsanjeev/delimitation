@@ -1,4 +1,4 @@
-"""Hot-reloadable GPU worker v8: full-page 180-DPI glm-ocr + qwen3-vl short-page retry + 30s download timeout."""
+"""Hot-reloadable GPU worker v9: 180-DPI glm-ocr + 5-tail/4-tail(NOTA-incl) math + qwen3-vl retry."""
 import base64
 import io
 import json
@@ -82,12 +82,27 @@ def _export_to_ntfy(stem: str, out_json: Path) -> None:
     flag.write_text("ok", encoding="utf-8")
 
 
-def _check_row_math(vals: list[int], num_cands: int) -> bool:
-    return (
-        len(vals) == num_cands + 5
-        and sum(vals[:num_cands]) == vals[-5]
-        and vals[-5] + vals[-4] + vals[-3] == vals[-2]
-    )
+def _match_row_layout(int_vals: list[int], num_cands: int) -> tuple[list[int], str, int] | None:
+    for need, layout in ((num_cands + 5, "5_tail"), (num_cands + 4, "nota_incl_4"), (num_cands + 4, "4_tail_no_tot")):
+        cands = []
+        if len(int_vals) >= need:
+            cands.append(int_vals[-need:])
+            if len(int_vals) >= need + 2:
+                cands.append(int_vals[2 : 2 + need])
+                cands.append(int_vals[1 : 1 + need])
+        if len(int_vals) == need - 1:
+            cands.append(int_vals + [0])
+        for cand in cands:
+            if layout == "5_tail":
+                if sum(cand[:num_cands]) == cand[-5] and cand[-5] + cand[-4] + cand[-3] == cand[-2] and cand[-5] > 0:
+                    return cand, layout, cand[-5]
+            elif layout == "nota_incl_4":
+                if sum(cand[: num_cands + 1]) == cand[-3] and cand[-3] > 0:
+                    return cand, layout, cand[-3]
+            elif layout == "4_tail_no_tot":
+                if sum(cand[:num_cands]) == cand[-4] and cand[-4] > 0:
+                    return cand, layout, cand[-4]
+    return None
 
 
 def _parse_tr_rows(html: str, num_cands: int) -> tuple[list[dict], list[dict]]:
@@ -109,22 +124,11 @@ def _parse_tr_rows(html: str, num_cands: int) -> tuple[list[dict], list[dict]]:
                 nums.append(int(m_num.group(0)) if m_num else None)
 
         int_vals = [x if x is not None else 0 for x in nums]
-        matched = None
-        cands = []
-        if len(int_vals) >= need:
-            cands.append(int_vals[-need:])
-            if len(int_vals) >= need + 2:
-                cands.append(int_vals[2 : 2 + need])
-                cands.append(int_vals[1 : 1 + need])
-        if len(int_vals) == need - 1:
-            cands.append(int_vals + [0])
-        for cand in cands:
-            if _check_row_math(cand, num_cands) and cand[-5] > 0:
-                matched = cand
-                break
+        hit = _match_row_layout(int_vals, num_cands)
         row_label = " ".join(texts[:2])[:80]
-        if matched:
-            verified_rows.append({"label": row_label, "vals": matched})
+        if hit:
+            matched, layout, tv = hit
+            verified_rows.append({"label": row_label, "vals": matched, "layout": layout, "tv": tv})
         else:
             other_rows.append({"label": row_label, "texts": texts[: need + 3]})
     return verified_rows, other_rows
@@ -134,7 +138,7 @@ def _infer_num_cands(html: str) -> int | None:
     best_nc, best_hits = None, 0
     for nc in range(4, 36):
         vrows, _ = _parse_tr_rows(html, nc)
-        hits = sum(1 for r in vrows if r["vals"][-5] <= 3000 and not NON_BOOTH_RE.match(r["label"]))
+        hits = sum(1 for r in vrows if r["tv"] <= 3000 and not NON_BOOTH_RE.match(r["label"]))
         if hits > best_hits:
             best_hits = hits
             best_nc = nc
@@ -206,8 +210,13 @@ def main() -> None:
     for stem in stems:
         out_json = OUT_DIR / f"{stem}_pages.json"
         if out_json.exists():
-            _export_to_ntfy(stem, out_json)
-            continue
+            try:
+                old = json.loads(out_json.read_text(encoding="utf-8"))
+                if old.get("num_cands") is not None or old.get("worker_ver", 0) >= 9:
+                    _export_to_ntfy(stem, out_json)
+                    continue
+            except Exception:
+                pass
         url = url_map.get(stem)
         if not url:
             continue
@@ -235,10 +244,10 @@ def main() -> None:
                 break
 
         if num_cands is None:
-            payload = {"stem": stem, "num_pages": len(doc), "num_cands": None, "verified_booths": [], "summary_candidates": []}
+            payload = {"stem": stem, "worker_ver": 9, "num_pages": len(doc), "num_cands": None, "verified_booths": [], "summary_candidates": []}
             out_json.write_text(json.dumps(payload), encoding="utf-8")
             done_count += 1
-            notify(f"{stem} ({len(doc)}p): skipped (0 verified rows on p1 at 0/90/270)", title="GPU v8 Skip")
+            notify(f"{stem} ({len(doc)}p): skipped (0 verified rows on p1 at 0/90/270)", title="GPU v9 Skip")
             continue
 
         all_verified: list[dict] = []
@@ -257,7 +266,7 @@ def main() -> None:
             vrows, orows = _parse_tr_rows(html, num_cands)
             for vr in vrows:
                 vr["page"] = pno + 1
-                if vr["vals"][-5] > 3000 or NON_BOOTH_RE.match(vr["label"]):
+                if vr["tv"] > 3000 or NON_BOOTH_RE.match(vr["label"]):
                     summary_candidates.append(vr)
                 else:
                     tv = tuple(vr["vals"])
@@ -272,8 +281,8 @@ def main() -> None:
                     summary_candidates.append(orow)
 
         # Auto-retry short pages (<= 4 pages) with qwen3-vl:8b if summary totals don't match yet
-        sum_evms = [s["vals"][-5] for s in summary_candidates if isinstance(s.get("vals"), list) and s["vals"][-5] > 10000 and s["vals"][-4] == 0]
-        cur_sum = sum(b["vals"][-5] for b in all_verified)
+        sum_evms = [s["tv"] for s in summary_candidates if isinstance(s.get("tv"), int) and s["tv"] > 10000]
+        cur_sum = sum(b["tv"] for b in all_verified)
         if sum_evms and cur_sum != max(sum_evms) and by_page:
             med = median(by_page.values())
             short_pages = [p for p in range(1, len(doc) + 1) if by_page.get(p, 0) < med]
@@ -286,7 +295,7 @@ def main() -> None:
                 vrows, _ = _parse_tr_rows(html, num_cands)
                 for vr in vrows:
                     vr["page"] = p
-                    if vr["vals"][-5] <= 3000 and not NON_BOOTH_RE.match(vr["label"]):
+                    if vr["tv"] <= 3000 and not NON_BOOTH_RE.match(vr["label"]):
                         tv = tuple(vr["vals"])
                         if tv not in seen_vecs:
                             seen_vecs.add(tv)
@@ -294,6 +303,7 @@ def main() -> None:
 
         payload = {
             "stem": stem,
+            "worker_ver": 9,
             "rot": best_rot,
             "num_pages": len(doc),
             "num_cands": num_cands,
