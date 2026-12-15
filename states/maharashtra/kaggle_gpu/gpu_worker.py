@@ -1,4 +1,4 @@
-"""Hot-reloadable GPU worker v10: 180-DPI glm-ocr + TRUE_NC_MAP locking + 180/p2 fallback + full qwen3-vl retry."""
+"""Hot-reloadable GPU worker v11: targeted full-page qwen3-vl:8b pass on near-zero stems (falls back to v10 glm-ocr)."""
 import base64
 import io
 import json
@@ -25,6 +25,7 @@ NTFY_TOPIC = os.getenv("NTFY_TOPIC", "mh-delim-gpu-sanjeev-7741")
 DATA_NTFY_TOPIC = os.getenv("DATA_NTFY_TOPIC", "mh-delim-gpu-data-sanjeev-7741")
 OUT_DIR = Path("/kaggle/working/gpu_pages_v8")
 PDF_DIR = Path("/kaggle/working/pdfs")
+QWEN_TARGET_STEMS = ["2025011343", "2024122030", "2024122414"]
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
 NON_BOOTH_RE = re.compile(
@@ -226,18 +227,28 @@ def main() -> None:
     skip = SKIP_STEMS | _hf_promoted_stems()
     queue = json.loads(urllib.request.urlopen(QUEUE_URL, timeout=20).read().decode("utf-8"))
     url_map = {item["stem"]: item["url"] for item in queue if "stem" in item and "url" in item}
-    stems_202412 = [item["stem"] for item in queue if item.get("stem", "").startswith("202412") and item["stem"] not in skip]
-    stems_other = [item["stem"] for item in queue if not item.get("stem", "").startswith("202412") and item["stem"] not in skip]
-    stems = stems_202412 + stems_other
+    if QWEN_TARGET_STEMS:
+        stems = [s for s in QWEN_TARGET_STEMS if s in url_map]
+        worker_ver = 11
+        ocr_model = "qwen3-vl:8b"
+        render_dpi = 200
+        notify(f"GPU v11 started: targeted qwen3-vl:8b pass on {len(stems)} stems: {stems}", title="GPU Worker Start")
+    else:
+        stems_202412 = [item["stem"] for item in queue if item.get("stem", "").startswith("202412") and item["stem"] not in skip]
+        stems_other = [item["stem"] for item in queue if not item.get("stem", "").startswith("202412") and item["stem"] not in skip]
+        stems = stems_202412 + stems_other
+        worker_ver = 10
+        ocr_model = "glm-ocr"
+        render_dpi = 180
+        notify(f"GPU v10 started: {len(stems)} remaining PDFs queued ({len(stems_202412)} 202412* + {len(stems_other)} other)", title="GPU Worker Start")
 
-    notify(f"GPU v10 started: {len(stems)} remaining PDFs queued ({len(stems_202412)} 202412* + {len(stems_other)} other)", title="GPU Worker Start")
     done_count = 0
     for stem in stems:
         out_json = OUT_DIR / f"{stem}_pages.json"
         if out_json.exists():
             try:
                 old = json.loads(out_json.read_text(encoding="utf-8"))
-                if old.get("worker_ver", 0) >= 10:
+                if old.get("worker_ver", 0) >= worker_ver:
                     _export_to_ntfy(stem, out_json)
                     continue
             except Exception:
@@ -285,11 +296,11 @@ def main() -> None:
         by_page: dict[int, int] = {}
 
         for pno in range(len(doc)):
-            html = first_html if pno == probe_page else ""
+            html = first_html if (pno == probe_page and ocr_model == "glm-ocr") else ""
             if not html:
-                img = _render_rot(doc[pno], best_rot)
+                img = _render_rot(doc[pno], best_rot, dpi=render_dpi)
                 try:
-                    html = _ask_ollama_page(img, "glm-ocr")
+                    html = _ask_ollama_page(img, ocr_model)
                 except Exception as e:
                     html = f"ERR:{e}"
             vrows, orows = _parse_tr_rows(html, num_cands)
@@ -309,10 +320,10 @@ def main() -> None:
                     orow["page"] = pno + 1
                     summary_candidates.append(orow)
 
-        # Auto-retry short pages (<= 4 pages) with qwen3-vl:8b if summary totals don't match yet
+        # Auto-retry short pages with qwen3-vl:8b if summary totals don't match yet (v10 glm-ocr mode only)
         sum_evms = [s["tv"] for s in summary_candidates if isinstance(s.get("tv"), int) and s["tv"] > 10000]
         cur_sum = sum(b["tv"] for b in all_verified)
-        if sum_evms and cur_sum != max(sum_evms) and by_page:
+        if ocr_model != "qwen3-vl:8b" and sum_evms and cur_sum != max(sum_evms) and by_page:
             med = median(by_page.values())
             short_pages = [p for p in range(1, len(doc) + 1) if by_page.get(p, 0) < med]
             for p in short_pages:
@@ -332,7 +343,8 @@ def main() -> None:
 
         payload = {
             "stem": stem,
-            "worker_ver": 10,
+            "worker_ver": worker_ver,
+            "ocr_model": ocr_model,
             "rot": best_rot,
             "num_pages": len(doc),
             "num_cands": num_cands,
@@ -342,11 +354,11 @@ def main() -> None:
         out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         _export_to_ntfy(stem, out_json)
         done_count += 1
-        msg = f"{stem} ({len(doc)}p, rot={best_rot}, cands={num_cands}): {len(all_verified)} verified booths, {len(summary_candidates)} summaries in {time.time() - t0:.1f}s"
+        msg = f"{stem} ({len(doc)}p, rot={best_rot}, cands={num_cands}, {ocr_model}): {len(all_verified)} verified booths, {len(summary_candidates)} summaries in {time.time() - t0:.1f}s"
         print(msg, flush=True)
-        notify(msg, title="GPU v10 Progress")
+        notify(msg, title=f"GPU v{worker_ver} Progress")
 
-    notify(f"Full-page v10 batch complete: {done_count} PDFs", title="GPU Worker Idle")
+    notify(f"Full-page v{worker_ver} batch complete: {done_count} PDFs", title="GPU Worker Idle")
 
 
 if __name__ == "__main__":
