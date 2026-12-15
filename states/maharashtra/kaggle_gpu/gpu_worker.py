@@ -1,4 +1,4 @@
-"""Hot-reloadable GPU worker v9: 180-DPI glm-ocr + 5-tail/4-tail(NOTA-incl) math + qwen3-vl retry."""
+"""Hot-reloadable GPU worker v10: 180-DPI glm-ocr + TRUE_NC_MAP locking + 180/p2 fallback + full qwen3-vl retry."""
 import base64
 import io
 import json
@@ -45,13 +45,34 @@ SKIP_STEMS = {
     "2024122045", "2024122046", "2024122047", "2024122048", "2024122049", "2024122051", "2024122052",
     "2024122054", "2024122054-1", "2024122055", "2024122057", "2024122059", "2024122060", "2024122061", "2024122062", "2024122065", "2024122066", "2024122067",
     "2024122070", "2024122071", "2024122073", "2024122075", "2024122077", "2024122078", "2024122079", "2024122080", "2024122082",
-    "2024122082-1", "2024122082-2", "2024122083", "2024122084", "2024122088", "2024122089", "2024122090", "2024122091",
+    "2024122082-1", "2024122082-2", "2024122083", "2024122084", "2024122087", "2024122088", "2024122089", "2024122090", "2024122091",
     "2024122092", "2024122094", "2024122097", "2024122310", "2024122311", "2024122312", "2024122314", "2024122315", "2024122315-1",
     "2024122318", "2024122330", "2024122331", "2024122336", "2024122339", "2024122341-1",
     "2024122342", "2024122343", "2024122352", "2024122365", "2024122367", "2024122368",
     "2024122370", "2024122372-1", "2024122373-1", "2024122377", "2024122381", "2024122385",
     "2024122392", "2024122417", "2024122420", "2024122427", "2024122428", "2024122431",
     "2024122447", "2024122448", "2024122462", "2024122469", "2024122477",
+    "2024111396", "2025012861",
+}
+
+TRUE_NC_MAP = {
+    "20241219100": 13, "2024121920": 10, "2024121922": 15, "2024121937": 19,
+    "2024121965": 22, "2024121966": 17, "2024121974": 11, "2024121983": 13,
+    "2024121984": 17, "2024121990": 14, "2024121992": 13, "2024121993": 19,
+    "2024121996": 14, "2024122019": 14, "2024122025": 6, "2024122030": 20,
+    "2024122034": 22, "2024122036": 9, "2024122041": 23, "2024122052": 16,
+    "2024122055": 27, "2024122057": 17, "2024122059": 14, "2024122060": 10,
+    "2024122065": 11, "2024122066": 9, "2024122071": 18, "2024122072": 22,
+    "2024122075": 14, "2024122076": 8, "2024122078": 15, "2024122079": 11,
+    "2024122083": 19, "2024122086": 14, "2024122094": 13, "2024122315": 18,
+    "2024122315-1": 20, "2024122319-1": 20, "2024122329": 19, "2024122332": 13,
+    "2024122335": 18, "2024122351": 23, "2024122352": 20, "2024122354": 19,
+    "2024122356": 14, "2024122358": 17, "2024122359": 19, "2024122363": 13,
+    "2024122364": 18, "2024122373-1": 19, "2024122375-1": 20, "2024122383": 19,
+    "2024122386": 7, "2024122388": 4, "2024122414": 15, "2024122426": 15,
+    "2024122430": 4, "2024122457": 14, "2024122458": 30, "2024122470": 31,
+    "2024122487": 15, "2024122496": 6, "2025011022": 12, "2025011055": 20,
+    "2025011343": 15, "2025011359": 25, "2025011662": 14,
 }
 
 
@@ -134,12 +155,16 @@ def _parse_tr_rows(html: str, num_cands: int) -> tuple[list[dict], list[dict]]:
     return verified_rows, other_rows
 
 
-def _infer_num_cands(html: str) -> int | None:
+def _infer_num_cands(html: str, locked_nc: int | None = None) -> int | None:
+    if locked_nc is not None:
+        vrows, _ = _parse_tr_rows(html, locked_nc)
+        hits = sum(1 for r in vrows if r["tv"] <= 3000 and not NON_BOOTH_RE.match(r["label"]))
+        return locked_nc if hits >= 2 else None
     best_nc, best_hits = None, 0
-    for nc in range(4, 36):
+    for nc in range(4, 70):
         vrows, _ = _parse_tr_rows(html, nc)
         hits = sum(1 for r in vrows if r["tv"] <= 3000 and not NON_BOOTH_RE.match(r["label"]))
-        if hits > best_hits:
+        if hits >= best_hits and hits > 0:
             best_hits = hits
             best_nc = nc
     return best_nc if best_hits >= 2 else None
@@ -205,14 +230,14 @@ def main() -> None:
     stems_other = [item["stem"] for item in queue if not item.get("stem", "").startswith("202412") and item["stem"] not in skip]
     stems = stems_202412 + stems_other
 
-    notify(f"GPU v8 started: {len(stems)} remaining PDFs queued ({len(stems_202412)} 202412* + {len(stems_other)} other)", title="GPU Worker Start")
+    notify(f"GPU v10 started: {len(stems)} remaining PDFs queued ({len(stems_202412)} 202412* + {len(stems_other)} other)", title="GPU Worker Start")
     done_count = 0
     for stem in stems:
         out_json = OUT_DIR / f"{stem}_pages.json"
         if out_json.exists():
             try:
                 old = json.loads(out_json.read_text(encoding="utf-8"))
-                if old.get("num_cands") is not None or old.get("worker_ver", 0) >= 9:
+                if old.get("worker_ver", 0) >= 10:
                     _export_to_ntfy(stem, out_json)
                     continue
             except Exception:
@@ -231,23 +256,27 @@ def main() -> None:
 
         t0 = time.time()
         doc = fitz.open(str(pdf_p))
-        best_rot, num_cands, first_html = 0, None, ""
-        for rot in (0, 90, 270):
-            img0 = _render_rot(doc[0], rot)
-            try:
-                h0 = _ask_ollama_page(img0, "glm-ocr")
-            except Exception:
-                h0 = ""
-            nc = _infer_num_cands(h0)
-            if nc is not None:
-                best_rot, num_cands, first_html = rot, nc, h0
+        locked_nc = TRUE_NC_MAP.get(stem)
+        best_rot, num_cands, first_html, probe_page = 0, None, "", 0
+        for p_idx in (0, 1) if len(doc) > 1 else (0,):
+            for rot in (0, 90, 270, 180):
+                img0 = _render_rot(doc[p_idx], rot)
+                try:
+                    h0 = _ask_ollama_page(img0, "glm-ocr")
+                except Exception:
+                    h0 = ""
+                nc = _infer_num_cands(h0, locked_nc)
+                if nc is not None:
+                    best_rot, num_cands, first_html, probe_page = rot, nc, h0, p_idx
+                    break
+            if num_cands is not None:
                 break
 
         if num_cands is None:
-            payload = {"stem": stem, "worker_ver": 9, "num_pages": len(doc), "num_cands": None, "verified_booths": [], "summary_candidates": []}
+            payload = {"stem": stem, "worker_ver": 10, "num_pages": len(doc), "num_cands": locked_nc, "verified_booths": [], "summary_candidates": []}
             out_json.write_text(json.dumps(payload), encoding="utf-8")
             done_count += 1
-            notify(f"{stem} ({len(doc)}p): skipped (0 verified rows on p1 at 0/90/270)", title="GPU v9 Skip")
+            notify(f"{stem} ({len(doc)}p): skipped (0 verified rows on p1/p2 at 0/90/270/180)", title="GPU v10 Skip")
             continue
 
         all_verified: list[dict] = []
@@ -256,7 +285,7 @@ def main() -> None:
         by_page: dict[int, int] = {}
 
         for pno in range(len(doc)):
-            html = first_html if pno == 0 else ""
+            html = first_html if pno == probe_page else ""
             if not html:
                 img = _render_rot(doc[pno], best_rot)
                 try:
@@ -286,7 +315,7 @@ def main() -> None:
         if sum_evms and cur_sum != max(sum_evms) and by_page:
             med = median(by_page.values())
             short_pages = [p for p in range(1, len(doc) + 1) if by_page.get(p, 0) < med]
-            for p in short_pages[:4]:
+            for p in short_pages:
                 img = _render_rot(doc[p - 1], best_rot, dpi=200)
                 try:
                     html = _ask_ollama_page(img, "qwen3-vl:8b")
@@ -303,7 +332,7 @@ def main() -> None:
 
         payload = {
             "stem": stem,
-            "worker_ver": 9,
+            "worker_ver": 10,
             "rot": best_rot,
             "num_pages": len(doc),
             "num_cands": num_cands,
@@ -315,9 +344,9 @@ def main() -> None:
         done_count += 1
         msg = f"{stem} ({len(doc)}p, rot={best_rot}, cands={num_cands}): {len(all_verified)} verified booths, {len(summary_candidates)} summaries in {time.time() - t0:.1f}s"
         print(msg, flush=True)
-        notify(msg, title="GPU v8 Progress")
+        notify(msg, title="GPU v10 Progress")
 
-    notify(f"Full-page v8 batch complete: {done_count} PDFs", title="GPU Worker Idle")
+    notify(f"Full-page v10 batch complete: {done_count} PDFs", title="GPU Worker Idle")
 
 
 if __name__ == "__main__":
